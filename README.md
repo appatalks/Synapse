@@ -42,6 +42,11 @@ comparisons and an earlier answer check failed. See the
 [compatibility limits](docs/compatibility.md) and
 [technical white paper](docs/whitepaper/synapse-whitepaper.pdf).
 
+**Research only:** The [Amazon Ergo 1.1T MXFP4 study](https://github.com/appatalks/unified-memory-scheduler/blob/752b0a9519f39a582c1748a7edc768fe568457c1/docs/research/ergo-1t-mxfp4.md)
+ran the official 626 GB checkpoint at **0.39 tok/s** mean decode on the same
+hardware from NVMe, without further quantization. This used a standalone
+llama.cpp research build; it is not a Synapse compatibility claim.
+
 ## Install
 
 ### Let your agent set it up
