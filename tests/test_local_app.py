@@ -2338,7 +2338,7 @@ class LocalAppTests(unittest.TestCase):
         self.runtime.stop()
 
         self.assertFalse(self.runtime.status()["native_cache_active"])
-        for stem in ("native-cache-no-markers", "native-cache-disabled"):
+        for stem in ("native-cache-no-markers", "native-cache-disabled", "native-cache-partial"):
             model = self.root / (stem + ".gguf")
             write_metadata(model, HYBRID_METADATA)
             with mock.patch.object(app, "NATIVE_CACHE_VERIFICATION_TIMEOUT", 0.1):
@@ -2348,6 +2348,8 @@ class LocalAppTests(unittest.TestCase):
                 status = self.wait_state("error")
             self.assertFalse(status["native_cache_active"])
             self.assertIn("cache", status["error"].lower())
+            if stem == "native-cache-partial":
+                self.assertIn("partial cache activation is not accepted", status["error"])
             self.assertIsNotNone(self.runtime.process.poll())
             self.runtime.stop()
 

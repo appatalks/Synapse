@@ -136,7 +136,9 @@ Standard-backend trials, not experimental CPU-expert sharing or drafting.
 Only configurations that pass the input/answer/generation checks can win,
 and the same 5% selection margin applies. GPU cache allocation and KV
 precision must appear in backend output; an ignored/disabled cache is
-an error, not an uncached fallback. Allocation failures try a smaller
+an error, not an uncached fallback. A cache budget that leaves expert
+layers uncached is also rejected instead of being reported as fully active.
+Allocation failures try a smaller
 budget; missing activation stops cache trials. CPU-only, non-qualified
 platforms, dense models and unsupported backends keep ordinary trials.
 Cache budgets, context and thread counts remain internal measured settings,

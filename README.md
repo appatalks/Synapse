@@ -27,28 +27,32 @@ broad quality qualifications:
 
 | Model | Matched control | Accelerated | Gain |
 | --- | ---: | ---: | ---: |
+| Qwen4-35B-A3B Q4_K_M (unqualified candidate) | 73.30 tok/s | **112.71 tok/s** | **53.8%** |
+| Qwen4-35B-A3B BF16 GGUF (unqualified conversion) | **18.80 tok/s** | 15.27 tok/s | **-18.8%** |
+| Qwen4-35B-A3B official FP8 | Native block-scale support missing | Not measured | Not established |
 | GPT-OSS-120B MXFP4 | 25.69 tok/s | **39.46 tok/s** | **54%** |
 | Qwen3.8-Flash-Next IQ3_S | 25.39 tok/s | **43.88 tok/s** | **73%** |
 | GLM-4.5-Air 106B IQ4_XS | 12.67 tok/s | **17.28 tok/s** | **36%** |
 | Qwen3.6-35B-A3B Q8_0 | 45.50 tok/s | **77.99 tok/s** | **71%** |
-| Qwen4-35B-A3B Q4_K_M (unqualified candidate) | 73.30 tok/s | **112.71 tok/s** | **53.8%** |
 
-All rows use 512-token responses at 16K context on a Ryzen 9 9950X,
-RTX 5070 Ti 16GB and approximately 123 GiB RAM. The first four rows are
+All measured rows use 512-token responses at 16K context on a Ryzen 9 9950X,
+RTX 5070 Ti 16GB and approximately 123 GiB RAM. The four non-Qwen4 rows are
 three-run medians. Controls differ: GPT and Qwen3.6 use
 automatic placement, Qwen3.8 uses CPU experts, and GLM uses the fastest tested
 non-hybrid control. GLM used a 6 GiB cache; its 8 GiB attempt did not fit.
 These are not universal speed or quality guarantees: some strict reference
 comparisons and an earlier answer check failed.
 
-**Qwen4 qualification is incomplete.** Its row uses reinstalled Synapse
+**Qwen4 qualification is incomplete.** The Q4 row uses reinstalled Synapse
 0.3.0rc1 with a separately configured b12969 candidate: Standard automatic
 placement versus a 10 GiB native expert cache, F16 KV, 8/16 generation/prompt
 threads, no projector or MTP. Nine requests per arm covered three prompts
 over alternating backend loads; all 30 short answer checks passed.
 Small/large GPU caches matched full-vocabulary logits at 640 Qwen4 positions,
-but cached-versus-uncached execution failed a strict numerical gate. Two
-other MoE families also failed cache-capacity checks. These differences do
+but cached-versus-uncached execution failed a strict numerical gate.
+Follow-up controls identified partial coverage and prefill-path differences
+in the earlier cross-family cache checks; additional matched controls now
+pass, but the original differences are not fully explained. These differences do
 not establish which output is more accurate; the gain is not a qualified
 production recommendation.
 See the [installed-app methods and qualification results](https://github.com/appatalks/unified-memory-scheduler/blob/9d4f5c0a739e0620b0d9ac28ed42f693e61310fa/benchmarks/qwen4/installed-synapse-qualification.md).
@@ -56,10 +60,22 @@ See the [installed-app methods and qualification results](https://github.com/app
 The [tested Qwen4 bundle](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/06c1bf24df22f0045948928730f4ac8169a81f30)
 requires a Qwen4-capable backend; the pinned b11669 backend cannot load it.
 Separate installed-app projector runs identified solid red, green and blue
-images at 16K, not broad vision qualification. Official BF16 and FP8
-checkpoints remain separate
-research paths, with no matched Synapse acceleration gain claimed.
+images at 16K, not broad vision qualification.
+
+The BF16 row uses a research GGUF converted from the original checkpoint,
+with BF16/F32 tensors only, Standard automatic placement versus a 6 GiB
+native expert cache, and the same nine-request-per-arm protocol. The tested
+cache was **slower**, so it is not recommended for BF16. Five answer smokes
+per load passed, but a separate comparison against original Transformers
+logits failed the strict numerical gate; conversion and runtime qualification
+remain incomplete.
+
+The official FP8 checkpoint uses block scales that the tested native
+converter cannot preserve. Requantizing it to Q8 is not a substitute.
+The installer/backend update and original-format qualification are still
+required before claiming out-of-the-box support for the whole family.
 MTP and Strata remain unqualified.
+See the [BF16 measurements, corrected controls and FP8 blocker](https://github.com/appatalks/unified-memory-scheduler/blob/4565203d79a0e99572e4dac52908a4545d2976dd/benchmarks/qwen4/family-readiness.md).
 
 See the
 [recommended settings by model](docs/benchmarks/recommended-settings.md),

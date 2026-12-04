@@ -179,6 +179,8 @@ if int(args.moe_cache_mib) > 0 and not os.getenv("VRAMBRIDGE_HYBRID_PLAN"):
     elif Path(args.model).stem != "native-cache-no-markers":
         print(f"impl: CUDA0 MoE cache size = {int(args.moe_cache_mib):.2f} MiB for 32768 MiB of host experts",
               flush=True)
+        if Path(args.model).stem == "native-cache-partial":
+            print("impl: MoE cache budget is too small for 2 layers, they are not cached", flush=True)
 if os.getenv("VRAMBRIDGE_HYBRID_PLAN") and Path(args.model).stem != "hybrid-no-markers":
     plan = os.environ["VRAMBRIDGE_HYBRID_PLAN"]
     selected = 0 if plan == "auto" else sum(bool(line) and not line.startswith("#")

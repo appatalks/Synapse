@@ -1595,6 +1595,15 @@ class Runtime:
                                 self.state = "error"
                                 self.error = "Requested native GPU expert cache was disabled by the backend; fallback is not accepted."
                                 backend_failed = True
+                            if re.search(r"moe cache budget is too small for \d+ layers, they are not cached", lower):
+                                self.native_cache_mib = 0.0
+                                self.native_cache_allocations.clear()
+                                self.state = "error"
+                                self.error = ("Native GPU expert-cache budget leaves some expert layers uncached. "
+                                              "Choose a larger cache or Standard without an expert cache; "
+                                              "partial cache activation is not accepted.")
+                                LOG.error("%s", self.error)
+                                backend_failed = True
                         if self.strata_active and line.startswith("SYNAPSE_STRATA_VERIFIED "):
                             try:
                                 facts = json.loads(line.partition(" ")[2])
