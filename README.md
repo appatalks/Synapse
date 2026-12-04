@@ -47,6 +47,10 @@ ran the official 626 GB checkpoint at **0.39 tok/s** mean decode on the same
 hardware from NVMe, without further quantization. This used a standalone
 llama.cpp research build; it is not a Synapse compatibility claim.
 
+**Research only:** The [Qwen4 FP8 and Q4 screen](https://github.com/appatalks/unified-memory-scheduler/blob/7a794d4cbaf60d3b2fb2694c496979a1612d7abe/docs/research/qwen4-fp8-q4-screen.md)
+records narrow text and image checks. Q4 MTP output diverged from target-only;
+FP8 MTP was not tested. Neither result qualifies Synapse support or MTP.
+
 ## Install
 
 ### Let your agent set it up
