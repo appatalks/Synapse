@@ -20,24 +20,10 @@ Mixture-of-Experts (MoE) work between the GPU and CPU.
 
 ## Why use it?
 
-**Qwen4 early screen (not yet qualified):** In an isolated Synapse instance,
-the [current Qwen4-35B-A3B Q4_K_M bundle](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/06c1bf24df22f0045948928730f4ac8169a81f30)
-with its Q8 projector reached a 74.26 tok/s median across three 128-token
-requests using one prompt, 4K context, automatic GPU placement, F16 KV and
-no expert cache on a Ryzen 9 9950X / RTX 5070 Ti 16GB. This used a
-non-default llama.cpp b12969 candidate; it is not a broad quality or speed
-guarantee. One arithmetic and one solid-red image API smoke passed; broad
-vision quality is unqualified. The pinned b11669 backend cannot load Qwen4.
-A 16-position full-vocabulary CPU/GPU check failed a strict numerical gate;
-so did CPU cross-backend checks on three other MoE families. These differences
-do not establish which result is more accurate. MTP and Strata remain unqualified.
-See the [candidate screen and methods](https://github.com/appatalks/unified-memory-scheduler/blob/aea1f19c8fa557e1d80e6c11f36836165d19ddd1/benchmarks/qwen4/synapse-screen.md).
-The [earlier Qwen4 research screen](https://github.com/appatalks/unified-memory-scheduler/blob/7a794d4cbaf60d3b2fb2694c496979a1612d7abe/docs/research/qwen4-fp8-q4-screen.md)
-used separate runtimes and placements.
-
-On one test system, the optional Linux/NVIDIA research backend improved
-generation on four larger-than-VRAM models without changing target weights or
-skipping selected experts:
+On one test system, optional Linux/NVIDIA research backends improved
+generation on larger-than-VRAM models without changing target weights or
+skipping selected experts. These are experimental performance results, not
+broad quality qualifications:
 
 | Model | Matched control | Accelerated | Gain |
 | --- | ---: | ---: | ---: |
@@ -45,13 +31,37 @@ skipping selected experts:
 | Qwen3.8-Flash-Next IQ3_S | 25.39 tok/s | **43.88 tok/s** | **73%** |
 | GLM-4.5-Air 106B IQ4_XS | 12.67 tok/s | **17.28 tok/s** | **36%** |
 | Qwen3.6-35B-A3B Q8_0 | 45.50 tok/s | **77.99 tok/s** | **71%** |
+| Qwen4-35B-A3B Q4_K_M (unqualified candidate) | 73.30 tok/s | **112.71 tok/s** | **53.8%** |
 
-These are three-run, 512-token medians at 16K context on a Ryzen 9 9950X,
-RTX 5070 Ti 16GB and 123.48 GiB RAM. Controls differ: GPT and Qwen3.6 use
+All rows use 512-token responses at 16K context on a Ryzen 9 9950X,
+RTX 5070 Ti 16GB and approximately 123 GiB RAM. The first four rows are
+three-run medians. Controls differ: GPT and Qwen3.6 use
 automatic placement, Qwen3.8 uses CPU experts, and GLM uses the fastest tested
 non-hybrid control. GLM used a 6 GiB cache; its 8 GiB attempt did not fit.
 These are not universal speed or quality guarantees: some strict reference
-comparisons and an earlier answer check failed. See the
+comparisons and an earlier answer check failed.
+
+**Qwen4 qualification is incomplete.** Its row uses reinstalled Synapse
+0.3.0rc1 with a separately configured b12969 candidate: Standard automatic
+placement versus a 10 GiB native expert cache, F16 KV, 8/16 generation/prompt
+threads, no projector or MTP. Nine requests per arm covered three prompts
+over alternating backend loads; all 30 short answer checks passed.
+Small/large GPU caches matched full-vocabulary logits at 640 Qwen4 positions,
+but cached-versus-uncached execution failed a strict numerical gate. Two
+other MoE families also failed cache-capacity checks. These differences do
+not establish which output is more accurate; the gain is not a qualified
+production recommendation.
+See the [installed-app methods and qualification results](https://github.com/appatalks/unified-memory-scheduler/blob/9d4f5c0a739e0620b0d9ac28ed42f693e61310fa/benchmarks/qwen4/installed-synapse-qualification.md).
+
+The [tested Qwen4 bundle](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/06c1bf24df22f0045948928730f4ac8169a81f30)
+requires a Qwen4-capable backend; the pinned b11669 backend cannot load it.
+Separate installed-app projector runs identified solid red, green and blue
+images at 16K, not broad vision qualification. Official BF16 and FP8
+checkpoints remain separate
+research paths, with no matched Synapse acceleration gain claimed.
+MTP and Strata remain unqualified.
+
+See the
 [recommended settings by model](docs/benchmarks/recommended-settings.md),
 [benchmark details](docs/benchmarks/README.md), [model guide](docs/benchmarks/model-guide.md),
 [compatibility limits](docs/compatibility.md) and
