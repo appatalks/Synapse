@@ -289,6 +289,14 @@ test("Automatic and Hybrid payloads retain the explicit MTP draft instead of sil
   assert.equal(modelLoadPayload(standard), standard);
 });
 
+test("vision projector is retained in Automatic loads and restored controls", () => {
+  const settings = { model: "/models/model.gguf", execution_mode: "auto", mmproj: "/models/mmproj.gguf" };
+  assert.equal(modelLoadPayload(settings).mmproj, settings.mmproj);
+  const fields = modelControls();
+  restoreModelControls({ state: "stopped", saved_model_settings: settings }, false, fields.control);
+  assert.equal(fields.control("mmproj").value, settings.mmproj);
+});
+
 test("Require Hybrid inherits model-specific defaults unless its cache was explicitly chosen", () => {
   const status = { hybrid_available: true, hybrid_context: 98304,
     hybrid_cache_mib: 12000, hybrid_generic_cache_mib: 6144, default_context: 131072 };

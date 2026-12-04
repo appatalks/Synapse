@@ -1,5 +1,6 @@
 import hashlib
 import io
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -106,6 +107,41 @@ class ModelLibraryTests(unittest.TestCase):
         self.assertIn("SHA-256", state["error"])
         self.assertEqual(list((self.root / "test-sharded-model").iterdir()), [])
         self.assertFalse(library.listing()["models"][0]["installed"])
+
+    def test_curated_projector_is_paired_only_with_a_complete_bundle(self):
+        model = {**SHARDED_MODEL, "projector": SHARDED_MODEL["files"][1]["filename"]}
+        library = ModelLibrary(self.root, [model])
+        self.addCleanup(library.close)
+        folder = self.root / model["id"]
+        folder.mkdir()
+        (folder / model["filename"]).write_bytes(SHARDED_CONTENT[0])
+        self.assertIsNone(library.listing()["models"][0]["projector_path"])
+        (folder / model["projector"]).write_bytes(SHARDED_CONTENT[1])
+        self.assertTrue(library.listing()["models"][0]["installed"])
+        self.assertIsNone(library.listing()["models"][0]["projector_path"])
+        (folder / model["filename"]).unlink()
+        (folder / model["projector"]).unlink()
+        openers = [mock.Mock(), mock.Mock()]
+        for opener, content in zip(openers, SHARDED_CONTENT):
+            opener.open.return_value = io.BytesIO(content)
+        with mock.patch("synapse_app.model_library.urllib.request.build_opener", side_effect=openers), \
+                mock.patch("synapse_app.model_library.shutil.disk_usage") as disk:
+            disk.return_value.free = 2 * 1024**3
+            library.start(model["id"], str(self.root), True)
+            self.assertEqual(self.wait_library(library)["state"], "completed")
+        self.assertEqual(library.listing()["models"][0]["projector_path"], str(folder / model["projector"]))
+        projector = folder / model["projector"]
+        info = projector.stat()
+        os.utime(projector, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+        self.assertTrue(library.listing()["models"][0]["installed"])
+        self.assertIsNone(library.listing()["models"][0]["projector_path"])
+        with self.assertRaises(ValueError):
+            ModelLibrary(self.root, [{**model, "projector": "missing.gguf"}])
+
+    def test_curated_bundle_sizes_cover_every_pinned_file(self):
+        for model in CATALOG:
+            if "files" in model:
+                self.assertEqual(model["size"], sum(file["size"] for file in model["files"]), model["id"])
 
     def test_huihui_shards_use_quantization_subdirectories(self):
         for model in CATALOG:

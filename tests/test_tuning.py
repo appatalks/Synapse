@@ -62,6 +62,19 @@ class TuningTests(unittest.TestCase):
 
 
 class ExecutionProfileTests(unittest.TestCase):
+    def test_split_model_choices_change_when_a_later_shard_changes_or_disappears(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "model-00001-of-00002.gguf"
+            second = Path(directory) / "model-00002-of-00002.gguf"
+            first.write_bytes(b"first")
+            second.write_bytes(b"second")
+            original = EngineChoices.key(first, "f16", {})
+            second.write_bytes(b"changed shard")
+            self.assertNotEqual(original, EngineChoices.key(first, "f16", {}))
+            second.unlink()
+            with self.assertRaises(FileNotFoundError):
+                EngineChoices.key(first, "f16", {})
+
     def test_shared_context_policy_is_bounded_and_rejects_invalid_values(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "context-policy.json"

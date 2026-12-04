@@ -39,6 +39,22 @@ library says so. Auto Tune measures supported paths on your machine.
 Model downloads require substantial disk space and may have separate
 license terms; no model is downloaded without confirmation.
 
+## Vision projectors
+
+Select the matching projector GGUF in Model Controls or pass `mmproj` to
+`POST /api/v1/model/load`. A curated bundle downloaded and verified by SYNAPSE
+selects its companion when chosen from the library. A receipt detects file
+identity, size or modification-time changes; local files found by size are not
+re-hashed or automatically paired.
+The backend must confirm that it loaded the projector, or loading fails
+instead of silently continuing text-only. Image inputs can be sent through
+the OpenAI-compatible API; the built-in chat does not attach images.
+
+Vision currently uses Standard execution without expert caches or speculative
+decoding. Auto Tune tests Standard with the selected projector and keeps its
+measurements separate from text-only measurements. Projector activation does
+not establish model or image-answer quality.
+
 ## Hybrid eligibility pre-check
 
 In **Chat → Model Controls**, select a local GGUF in the browser or enter its

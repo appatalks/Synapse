@@ -2,6 +2,8 @@
 
 import hashlib
 import http.client
+import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -14,6 +16,9 @@ from collections import deque
 from .updates import HttpsRedirect
 
 
+LOG = logging.getLogger("synapse.model_library")
+RECEIPT = ".synapse-verified-bundle.json"
+
 CATALOG = (
     {"id": "qwen3-4b-q4", "name": "Qwen3 4B · Q4_K_M", "repo": "Qwen/Qwen3-4B-GGUF",
      "revision": "bc640142c66e1fdd12af0bd68f40445458f3869b", "filename": "Qwen3-4B-Q4_K_M.gguf",
@@ -23,6 +28,22 @@ CATALOG = (
      "revision": "15dcfc7e7c608c6161507211ed43c5b590801b4b", "filename": "gpt-oss-20b-MXFP4.gguf",
      "size": 12109566624, "sha256": "27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901",
      "license": "Apache-2.0", "gain": None, "evidence": "Standard 16K passed narrow checks; tested hybrid was slower."},
+    {"id": "qwen4-35b-a3b-q4", "name": "Qwen4 35B-A3B · Q4_K_M (candidate)",
+     "repo": "ggml-org/Qwen4-35B-A3B-GGUF", "revision": "06c1bf24df22f0045948928730f4ac8169a81f30",
+     "filename": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+     "projector": "mmproj-Qwen4-35B-A3B-Q8_0.gguf", "size": 33512032704,
+     "files": (
+         {"filename": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf", "size": 10948032,
+          "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"},
+         {"filename": "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf", "size": 27989660224,
+          "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"},
+         {"filename": "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf", "size": 4897230240,
+          "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"},
+         {"filename": "mmproj-Qwen4-35B-A3B-Q8_0.gguf", "size": 614194208,
+          "sha256": "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"},
+     ),
+     "license": "Apache-2.0", "gain": None,
+     "evidence": "Requires a Qwen4-capable backend; the pinned b11669 backend cannot load it. Narrow text and image checks passed with a separate b12969 candidate, but a strict CPU/GPU numerical gate failed. Broad quality and platform support are unqualified."},
     {"id": "qwen3-coder-30b", "name": "Qwen3 Coder 30B-A3B · Q4_K_M",
      "repo": "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF", "revision": "b17cb02dd882d5b6ab62fc777ad2995f19668350",
      "filename": "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf", "size": 18556689568,
@@ -86,6 +107,38 @@ def _model_files(model):
     return ({"filename": model["filename"], "size": model["size"], "sha256": model["sha256"]},)
 
 
+def model_shards(path: Path) -> list[Path]:
+    match = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", path.name, re.IGNORECASE)
+    if not match:
+        return [path]
+    total = int(match[2])
+    if int(match[1]) != 1 or not 1 <= total <= 128:
+        raise ValueError("Select the first GGUF shard with a supported shard count.")
+    return [path.with_name(path.name[:match.start(1)] + f"{index:05d}" + path.name[match.end(1):])
+            for index in range(1, total + 1)]
+
+
+def bundle_receipt(model, paths):
+    return {"schema_version": 1, "id": model["id"], "revision": model["revision"], "files": [
+        {"filename": file["filename"], "sha256": file["sha256"], "size": info.st_size,
+         "mtime_ns": info.st_mtime_ns, "device": info.st_dev, "inode": info.st_ino}
+        for file, info in zip(_model_files(model), (path.stat() for path in paths))
+    ]}
+
+
+def verified_bundle(model, paths):
+    receipt = paths[0].parent / RECEIPT
+    try:
+        if receipt.is_symlink() or not receipt.exists():
+            return False
+        if receipt.stat().st_size > 64 * 1024:
+            raise ValueError("Bundle receipt exceeds 64 KiB.")
+        return json.loads(receipt.read_text(encoding="utf-8")) == bundle_receipt(model, paths)
+    except (OSError, ValueError) as exc:
+        LOG.warning("Cannot verify curated model bundle receipt: %s", exc)
+        return False
+
+
 class Cancelled(Exception):
     pass
 
@@ -98,6 +151,11 @@ class ModelLibrary:
         self.metadata = metadata
         self.registered_provider = registered_provider
         self.catalog = {item["id"]: dict(item) for item in catalog}
+        for item in self.catalog.values():
+            projector = item.get("projector")
+            if projector is not None and (projector == item["filename"] or
+                                           projector not in {file["filename"] for file in _model_files(item)}):
+                raise ValueError("A curated projector must be a separate file in the model bundle.")
         self.lock = threading.Lock()
         self.cancelled = threading.Event()
         self.state = {"state": "idle", "active": False}
@@ -129,7 +187,11 @@ class ModelLibrary:
                              for file_path, file in zip(paths, _model_files(item)))
             except OSError:
                 exists = False
-            result.append({**item, "path": str(path), "installed": exists})
+            listing = {**item, "path": str(path), "installed": exists}
+            if item.get("projector"):
+                verified = exists and verified_bundle(item, paths)
+                listing["projector_path"] = str(path.parent / item["projector"]) if verified else None
+            result.append(listing)
         return {"directory": str(root), "models": result, "download": self.snapshot(),
                 "discovery": self.discovery()}
 
@@ -179,12 +241,12 @@ class ModelLibrary:
                 files_seen.add(identity)
                 missing, size = [], info.st_size
                 if match:
-                    total = int(match[2])
-                    if not 1 <= total <= 128:
+                    try:
+                        shards = model_shards(path)
+                    except ValueError:
                         missing = ["Shard count outside discovery limit"]
                     else:
-                        for index in range(1, total + 1):
-                            shard = path.with_name(path.name[:match.start(1)] + f"{index:05d}" + path.name[match.end(1):])
+                        for index, shard in enumerate(shards, 1):
                             if not shard.is_file():
                                 missing.append(shard.name)
                             elif index != 1:
@@ -296,6 +358,9 @@ class ModelLibrary:
             targets = [folder / file["filename"] for file in files]
             if any(target.exists() or target.is_symlink() for target in targets):
                 raise ValueError("Destination already exists; existing files are never overwritten.")
+            receipt = folder / RECEIPT
+            if model.get("projector") and (receipt.exists() or receipt.is_symlink()):
+                raise ValueError("A bundle verification receipt already exists; it is never overwritten.")
             if shutil.disk_usage(folder).free < model["size"] + 1024**3:
                 raise ValueError("Not enough free disk space for the model plus 1 GiB reserve.")
             downloaded = 0
@@ -319,7 +384,7 @@ class ModelLibrary:
                                     break
                                 count += len(chunk)
                                 if count > file["size"]:
-                                    raise ValueError("Download exceeded the expected model shard size.")
+                                    raise ValueError("Download exceeded the expected file size.")
                                 output.write(chunk)
                                 digest.update(chunk)
                                 with self.lock:
@@ -327,7 +392,7 @@ class ModelLibrary:
                         output.flush()
                         os.fsync(output.fileno())
                     if count != file["size"] or digest.hexdigest() != file["sha256"]:
-                        raise ValueError("Download size or SHA-256 did not match the pinned model shard.")
+                        raise ValueError("Download size or SHA-256 did not match the pinned file.")
                     downloaded += count
                     staged.append((temporary, target))
                 if self.cancelled.is_set():
@@ -335,6 +400,12 @@ class ModelLibrary:
                 for temporary, target in staged:
                     os.link(temporary, target)
                     published.append(target)
+                if model.get("projector"):
+                    with receipt.open("x", encoding="utf-8") as output:
+                        published.append(receipt)
+                        json.dump(bundle_receipt(model, targets), output, indent=2)
+                        output.flush()
+                        os.fsync(output.fileno())
             with self.lock:
                 self.state.update(state="completed", active=False, path=str(targets[0]))
             success = True

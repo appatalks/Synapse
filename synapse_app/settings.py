@@ -40,9 +40,9 @@ CHOICES = {
 def valid_settings(settings: object) -> bool:
     if not isinstance(settings, dict) or set(settings) != set(LOAD_FIELDS):
         return False
-    for key in ("model", "draft_model"):
+    for key in ("model", "draft_model", "mmproj"):
         value = settings[key]
-        if key == "draft_model" and value is None:
+        if key in ("draft_model", "mmproj") and value is None:
             continue
         if not isinstance(value, str) or not value.strip() or len(value) > 4096:
             return False
@@ -62,6 +62,8 @@ class ModelSettings:
                 if store.stat().st_size > 64 * 1024:
                     raise ValueError("Saved model settings exceed 64 KiB.")
                 saved = json.loads(store.read_text(encoding="utf-8"))
+                if isinstance(saved, dict) and isinstance(saved.get("settings"), dict):
+                    saved["settings"].setdefault("mmproj", None)
                 if (not isinstance(saved, dict) or saved.get("schema_version") != 1 or
                         not valid_settings(saved.get("settings"))):
                     raise ValueError("Saved model settings have an unsupported format.")

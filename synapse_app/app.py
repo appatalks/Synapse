@@ -60,6 +60,7 @@ HYBRID_VERIFICATION_TIMEOUT = 60
 KV_VERIFICATION_TIMEOUT = 60
 SPECULATION_VERIFICATION_TIMEOUT = 60
 NATIVE_CACHE_VERIFICATION_TIMEOUT = 60
+PROJECTOR_VERIFICATION_TIMEOUT = 60
 HYBRID_CHECK_LABELS = {
     "hybrid": "hybrid dispatcher activation", "coverage": "full routed-layer coverage",
     "context": "actual context size", "direct": "direct transfers", "registered": "host-memory registration",
@@ -620,6 +621,8 @@ class Runtime:
         self.kv_cache_verified = False
         self.flash_attention_verified: bool | None = None
         self.draft_model: str | None = None
+        self.mmproj: str | None = None
+        self.mmproj_verified = False
         self.draft_type = "none"
         self.draft_tokens = 9
         self.speculation_verified = False
@@ -762,6 +765,8 @@ class Runtime:
                 waiting.append("Native GPU expert-cache allocation")
             if self.draft_model is not None and self.backend_kind == "llama.cpp" and not self.speculation_verified:
                 waiting.append(f"{self.draft_type.upper()} speculative decoder activation")
+            if self.mmproj is not None and not self.mmproj_verified:
+                waiting.append("vision projector activation")
             if self.causal_active:
                 waiting.extend(sorted({"context", "microbatch", "causal", "kv", "gpu", "execution"} -
                                       self.causal_markers))
@@ -870,6 +875,8 @@ class Runtime:
                 "kv_cache_verified": self.kv_cache_verified,
                 "flash_attention_verified": self.flash_attention_verified,
                 "draft_model": self.draft_model,
+                "mmproj": self.mmproj,
+                "mmproj_verified": self.mmproj_verified,
                 "draft_type": self.draft_type,
                 "draft_tokens": self.draft_tokens,
                 "logical_cpus": len(available_cpus()),
@@ -898,6 +905,7 @@ class Runtime:
         if data.get("draft_model") not in (None, "") or data.get("draft_type", "none") != "none":
             return None
         machine = self.machine()
+        machine = _tuning.EngineChoices.projector_machine(machine, data.get("mmproj") or None)
         if hy4 and machine is not None:
             machine = self.hy4_machine(machine)
         entry = self.engine_choices.lookup(model, data.get("kv_cache_type", "f16"), machine)
@@ -1042,9 +1050,19 @@ class Runtime:
     def load(self, data: dict, *, remember: bool = True) -> None:
         model_value = data.get("model")
         model = readable_gguf(model_value, "Model")
+        projector_value = data.get("mmproj")
+        projector = readable_gguf(projector_value, "Vision projector") if projector_value not in (None, "") else None
+        if projector is not None and projector.samefile(model):
+            raise AppError(400, "The vision projector must be a separate GGUF file.")
+        if projector is not None and self.backend_kind != "llama.cpp":
+            raise AppError(400, "Vision projectors require a supported official llama.cpp backend.")
+        if projector is not None:
+            data = {**data, "mmproj": str(projector)}
         mode = data.get("execution_mode", self.default_execution_mode)
         if mode not in ("auto", "standard", "hybrid", "strata", "causal"):
             raise AppError(400, "Execution mode must be auto, standard, hybrid, or an installed provider.")
+        if projector is not None and mode not in ("auto", "standard"):
+            raise AppError(400, "Vision projectors are currently supported with Standard execution only.")
         variant = data.get("hybrid_variant", "auto")
         if variant not in ("auto", "classic", "hosted"):
             raise AppError(400, "Hybrid variant must be auto, classic, or hosted.")
@@ -1094,7 +1112,7 @@ class Runtime:
             if moe_layout(metadata) is None:
                 raise AppError(400, "Strata requires a complete routed-MoE descriptor.")
         selection = self._select_execution(metadata, model.stat().st_size,
-                                           "standard" if strata or causal or hy4 else learned["execution_mode"] if learned else mode, learned)
+                                           "standard" if strata or causal or hy4 or projector is not None else learned["execution_mode"] if learned else mode, learned)
         if learned is not None and selection["hybrid"] != (learned["execution_mode"] == "hybrid"):
             learned = None
             selection = self._select_execution(metadata, model.stat().st_size, mode)
@@ -1106,6 +1124,8 @@ class Runtime:
         transfer, selected_cache_mib = selection["transfer"], selection["cache_mib"]
         layout, planned_context = selection["layout"], selection["context"]
         reason = selection["reason"]
+        if projector is not None and mode == "auto" and learned is None:
+            reason = "Vision projectors use Standard execution; accelerated profiles are not qualified with projectors."
         selected_experts = 0
         selected_plan_sha256 = None
         if mode == "hybrid" and not hybrid:
@@ -1141,6 +1161,8 @@ class Runtime:
         draft_value = data.get("draft_model")
         draft_type = data.get("draft_type", "dflash" if draft_value not in (None, "") else "none")
         draft_tokens = data.get("draft_tokens", 4 if draft_type == "mtp" else 9)
+        if projector is not None and (hy4 or strata or causal or expert_cache_mib or draft_type != "none"):
+            raise AppError(400, "Vision projectors are not qualified with providers, expert caches or speculative decoding.")
         if hy4 and (type(context) is not int or not _tuning.HY4_CONTEXTS[0] <= context <= _tuning.HY4_CONTEXTS[-1] or
                     placement != "auto" or kv_cache_type != "f16" or expert_cache_mib != 0 or
                     load_mode != "auto" or draft_type != "none" or draft_value not in (None, "") or
@@ -1280,6 +1302,8 @@ class Runtime:
             ]
             if selected_executable.lower().endswith(".py"):
                 command.insert(0, sys.executable)
+            if projector is not None:
+                command += ["--mmproj", str(projector)]
             if self.backend_kind == "llama.cpp":
                 command += ["--slots"]
             if hybrid:
@@ -1445,6 +1469,8 @@ class Runtime:
             self.kv_cache_verified = False
             self.flash_attention_verified = None
             self.draft_model = str(draft) if draft is not None else None
+            self.mmproj = str(projector) if projector is not None else None
+            self.mmproj_verified = False
             self.draft_type = draft_type
             self.draft_tokens = draft_tokens
             self.speculation_verified = False
@@ -1488,6 +1514,8 @@ class Runtime:
                                           else line.rstrip().replace(key, "[redacted]"))[:2000])
                         self.last_output_at = time.monotonic()
                         lower = line.lower()
+                        if self.mmproj is not None and "loaded multimodal model" in lower and self.mmproj in line:
+                            self.mmproj_verified = True
                         if self.hy4_active:
                             if "tensor per_layer_token_embd.weight " in lower and "lazy read enabled" in lower:
                                 self.hy4_markers.add("engram")
@@ -1740,6 +1768,8 @@ class Runtime:
                                     self.loading_phase = "Verifying Q8 cache and Flash Attention"
                                 if verify_speculation and not self.speculation_verified:
                                     self.loading_phase = f"Verifying {self.draft_type.upper()} speculative decoding"
+                                if self.mmproj is not None and not self.mmproj_verified:
+                                    self.loading_phase = "Verifying vision projector"
                         if verify_speculation:
                             slots = self._backend_slots(port, key, timeout=1)
                             if not all(slot.get("speculative") is True for slot in slots):
@@ -1778,6 +1808,7 @@ class Runtime:
                                         {"context", "microbatch", "causal", "kv", "gpu", "execution"} <= self.causal_markers)) and
                                     (self.kv_cache_type != "q8_0" or
                                      (self.kv_cache_verified and self.flash_attention_verified is True)) and
+                                    (self.mmproj is None or self.mmproj_verified) and
                                     (not verify_speculation or self.speculation_verified)):
                                 self.state = "ready"
                                 if self.remember_load:
@@ -1813,9 +1844,13 @@ class Runtime:
                     hy4_expired = (self.hy4_active and self.backend_ready_at is not None and
                                    time.monotonic() - self.backend_ready_at >= SPECULATION_VERIFICATION_TIMEOUT and
                                    not HY4_MARKERS <= self.hy4_markers)
+                    projector_expired = (self.mmproj is not None and not self.mmproj_verified and
+                                         self.backend_ready_at is not None and
+                                         time.monotonic() - self.backend_ready_at >= PROJECTOR_VERIFICATION_TIMEOUT)
                     if (self.process is process and self.state == "loading"
                             and (time.monotonic() >= deadline or verification_expired or cache_expired or
-                                 speculation_expired or native_cache_expired or strata_expired or causal_expired or hy4_expired)):
+                                 speculation_expired or native_cache_expired or strata_expired or causal_expired or hy4_expired or
+                                 projector_expired)):
                         self._terminate(process)
                         self.state = "error"
                         missing = ", ".join(sorted(self.required_hybrid_markers - self.hybrid_markers))
@@ -1844,6 +1879,8 @@ class Runtime:
                             self.error = "Strata provider verification timed out. No native or target-only fallback was accepted."
                         if self.causal_active:
                             self.error = "Provider verification timed out. No unverified execution fallback was accepted."
+                        if self.mmproj is not None and not self.mmproj_verified:
+                            self.error = "Vision projector activation was not confirmed. No text-only fallback was accepted."
                         LOG.error("%s", self.error)
                         return
             time.sleep(0.2)
@@ -1906,6 +1943,8 @@ class Runtime:
                 self.error = None
                 self.readiness_error = None
                 self.model = None
+                self.mmproj = None
+                self.mmproj_verified = False
                 self.resources = None
                 self.resource_error = None
                 self.cpu_sample = None
@@ -2266,6 +2305,13 @@ class Handler(BaseHTTPRequestHandler):
             elif method == "POST" and path == "/api/v1/tuning/start":
                 data = self._body()
                 data["model"] = str(readable_gguf(data.get("model"), "Model"))
+                if data.get("mmproj") not in (None, ""):
+                    projector = readable_gguf(data["mmproj"], "Vision projector")
+                    if projector.samefile(data["model"]):
+                        raise AppError(400, "The vision projector must be a separate GGUF file.")
+                    data["mmproj"] = str(projector)
+                elif "mmproj" in data:
+                    data["mmproj"] = None
                 try:
                     with self.server.operation_lock:
                         if self.server.chat_queue:

@@ -17,6 +17,7 @@ parser.add_argument("--host")
 parser.add_argument("--port", type=int)
 parser.add_argument("--api-key")
 parser.add_argument("--model")
+parser.add_argument("--mmproj")
 parser.add_argument("--n-gpu-layers")
 parser.add_argument("--fit-target")
 parser.add_argument("--fit", nargs="?", const="enabled")
@@ -84,6 +85,8 @@ else:
     time.sleep(0.15)
 if Path(args.model).stem == "gpu-fail":
     print("ggml_cuda_init: failed to initialize CUDA: test driver unavailable", flush=True)
+if args.mmproj and Path(args.mmproj).stem != "mmproj-unconfirmed":
+    print(f"srv load_model: loaded multimodal model, '{args.mmproj}'", flush=True)
 if getattr(args, "lazy_mode", None) == "on":
     if args.load_mode == "mmap" and Path(args.model).stem != "hy4-missing-engram":
         print("add: tensor per_layer_token_embd.weight (size = 60425 MiB) lazy read enabled", flush=True)
@@ -91,6 +94,7 @@ if getattr(args, "lazy_mode", None) == "on":
     print(f"srv: initializing, n_slots = 1, n_ctx_slot = {args.ctx_size}", flush=True)
 print(json.dumps({
     "pid": os.getpid(),
+    "mmproj": args.mmproj,
     "gpu_layers": args.n_gpu_layers,
     "fit_target": args.fit_target,
     "fit": args.fit,
@@ -277,6 +281,13 @@ class Handler(BaseHTTPRequestHandler):
         stats["requests"] += 1
         request_index = stats["requests"]
         if prompt.startswith("SYNAPSE_TUNING_CHECK"):
+            if Path(args.model).stem == "tuning-thinking-conflict" and data.get("reasoning_effort") != "off":
+                self.send_json(500, {"error": {"message": "Conflicting thinking settings: "
+                                                         "enable_thinking=false with reasoning_effort=low"}})
+                return
+            if Path(args.model).stem == "tuning-thinking-other-error":
+                self.send_json(500, {"error": {"message": "Unexpected template error."}})
+                return
             content = json.dumps({"start": "cedar4821", "middle": "violet7319", "end": "quartz9067"})
             if Path(args.model).stem == "tuning-wrong-answer":
                 content = '{"start":"wrong"}'

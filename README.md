@@ -20,6 +20,21 @@ Mixture-of-Experts (MoE) work between the GPU and CPU.
 
 ## Why use it?
 
+**Qwen4 early screen (not yet qualified):** In an isolated Synapse instance,
+the [current Qwen4-35B-A3B Q4_K_M bundle](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/06c1bf24df22f0045948928730f4ac8169a81f30)
+with its Q8 projector reached a 74.26 tok/s median across three 128-token
+requests using one prompt, 4K context, automatic GPU placement, F16 KV and
+no expert cache on a Ryzen 9 9950X / RTX 5070 Ti 16GB. This used a
+non-default llama.cpp b12969 candidate; it is not a broad quality or speed
+guarantee. One arithmetic and one solid-red image API smoke passed; broad
+vision quality is unqualified. The pinned b11669 backend cannot load Qwen4.
+A 16-position full-vocabulary CPU/GPU check failed a strict numerical gate;
+so did CPU cross-backend checks on three other MoE families. These differences
+do not establish which result is more accurate. MTP and Strata remain unqualified.
+See the [candidate screen and methods](https://github.com/appatalks/unified-memory-scheduler/blob/aea1f19c8fa557e1d80e6c11f36836165d19ddd1/benchmarks/qwen4/synapse-screen.md).
+The [earlier Qwen4 research screen](https://github.com/appatalks/unified-memory-scheduler/blob/7a794d4cbaf60d3b2fb2694c496979a1612d7abe/docs/research/qwen4-fp8-q4-screen.md)
+used separate runtimes and placements.
+
 On one test system, the optional Linux/NVIDIA research backend improved
 generation on four larger-than-VRAM models without changing target weights or
 skipping selected experts:

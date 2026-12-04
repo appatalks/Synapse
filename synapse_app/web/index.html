@@ -93,6 +93,9 @@
           <form id="load-form">
             <label for="model">Model path</label>
             <div class="copy-row"><input id="model" name="model" placeholder="/path/to/model.gguf" required autocomplete="off" spellcheck="false"><button id="browse-models" type="button" class="secondary">Browse models</button></div>
+            <label for="mmproj">Vision projector (optional)</label>
+            <div class="copy-row"><input id="mmproj" placeholder="/path/to/mmproj.gguf" autocomplete="off" spellcheck="false"><button id="browse-projector" type="button" class="secondary">Browse projectors</button></div>
+            <p class="hint">Use the projector matching this model. Verified curated downloads select their companion while their files remain unchanged; vision currently uses Standard execution without expert caching or speculative decoding.</p>
             <button id="precheck-model" type="button" class="secondary" disabled>Check hybrid eligibility</button>
             <p id="model-precheck" class="precheck-result" role="status" aria-live="polite">Choose a GGUF or enter its path, then check hybrid eligibility without loading weights.</p>
             <section id="model-browser" class="file-browser" aria-label="Local model browser" hidden>

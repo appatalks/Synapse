@@ -826,6 +826,52 @@ class LocalAppTests(unittest.TestCase):
             finally:
                 restarted.stop(closing=True)
 
+    def test_projector_is_verified_saved_and_restored_by_auto_tune(self):
+        store = self.root / "model-settings.json"
+        self.runtime.model_settings = app._settings.ModelSettings(store)
+        write_metadata(self.model, {"general.architecture": "fixture", "fixture.context_length": 1024})
+        projector = self.root / "projector.gguf"
+        projector.write_bytes(b"GGUF-test-projector")
+        status = self.load(mmproj=str(projector), execution_mode="auto")
+        self.assertTrue(status["mmproj_verified"])
+        self.assertIn("Vision projectors use Standard", status["selection_reason"])
+        self.assertEqual(status["saved_model_settings"]["mmproj"], str(projector))
+        code, _, body = self.request("POST", "/api/v1/tuning/start",
+                                     {"model": str(self.model), "context": 1024, "confirm": True})
+        self.assertEqual(code, 202, body)
+        report = self.wait_tuning("completed")
+        self.assertEqual(report["trials"][0]["settings"]["mmproj"], str(projector))
+        self.assertEqual(self.runtime.status()["mmproj"], str(projector))
+        machine = self.server._machine()
+        self.assertIsNone(self.server.choices.lookup(self.model, "f16", machine))
+        projector_machine = app._tuning.EngineChoices.projector_machine(machine, str(projector))
+        self.assertIsNotNone(self.server.choices.lookup(self.model, "f16", projector_machine))
+        saved = json.loads(store.read_text())
+        saved["settings"].pop("mmproj")
+        store.write_text(json.dumps(saved))
+        self.assertIsNone(app._settings.ModelSettings(store).settings["mmproj"])
+
+    def test_projector_never_silently_falls_back_to_text_only(self):
+        projector = self.root / "mmproj-unconfirmed.gguf"
+        projector.write_bytes(b"GGUF-test-projector")
+        with mock.patch.object(app, "PROJECTOR_VERIFICATION_TIMEOUT", 0.1):
+            self.assertEqual(self.request("POST", "/api/v1/model/load",
+                                          {"model": str(self.model), "mmproj": str(projector)})[0], 202)
+            status = self.wait_state("error")
+        self.assertIn("No text-only fallback", status["error"])
+        self.runtime.stop()
+        for data in ({"mmproj": str(self.model)}, {"mmproj": str(projector), "expert_cache_mib": 1024},
+                     {"mmproj": str(projector), "execution_mode": "hybrid"}):
+            self.assertEqual(self.request("POST", "/api/v1/model/load", {"model": str(self.model), **data})[0], 400)
+        write_metadata(self.model, {"general.architecture": "fixture", "fixture.context_length": 1024})
+        self.load()
+        process = self.runtime.process
+        code, _, _ = self.request("POST", "/api/v1/tuning/start",
+                                  {"model": str(self.model), "mmproj": str(self.model), "confirm": True})
+        self.assertEqual(code, 400)
+        self.assertIs(self.runtime.process, process)
+        self.assertEqual(self.runtime.status()["state"], "ready")
+
     def test_model_settings_keep_requested_context_when_backend_adjusts_it(self):
         store = self.root / "model-settings.json"
         self.runtime.model_settings = app._settings.ModelSettings(store)
@@ -2379,6 +2425,22 @@ class LocalAppTests(unittest.TestCase):
         self.assertEqual(code, 202, body)
         report = self.wait_tuning("completed")
         self.assertTrue(report["trials"][0]["capacity_passed"])
+
+    def test_auto_tune_retries_only_the_reported_thinking_setting_conflict(self):
+        for name, state in (("tuning-thinking-conflict", "completed"),
+                            ("tuning-thinking-other-error", "error")):
+            with self.subTest(name=name):
+                model = self.root / f"{name}.gguf"
+                write_metadata(model, {"general.architecture": "gpt-oss", "gpt-oss.context_length": 1024})
+                code, _, body = self.request("POST", "/api/v1/tuning/start",
+                                             {"model": str(model), "confirm": True})
+                self.assertEqual(code, 202, body)
+                report = self.wait_tuning(state)
+                if state == "completed":
+                    self.assertTrue(report["trials"][0]["capacity_passed"])
+                else:
+                    self.assertIn("Unexpected template error", report["trials"][0]["error"])
+                self.runtime.stop()
 
     def test_auto_tune_does_not_retry_an_unconfirmed_native_cache(self):
         model = self.root / "native-cache-no-markers.gguf"
