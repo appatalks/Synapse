@@ -17,6 +17,7 @@ import time
 from typing import Callable
 
 from . import profiles
+from .model_library import model_shards
 
 
 LOG = logging.getLogger("synapse.tuning")
@@ -26,7 +27,7 @@ HY4_FIT_MIB = 2048
 LOAD_FIELDS = ("model", "execution_mode", "context", "placement", "cpu_threads", "batch_threads",
                "load_mode", "expert_cache_mib", "fit_target_mib", "host_op_offload", "cpu_poll",
                "op_offload_min_batch", "kv_cache_type", "draft_model", "draft_type", "draft_tokens",
-               "hybrid_variant")
+               "hybrid_variant", "mmproj")
 CHOICE_FIELDS = ("execution_mode", "hybrid_variant", "context", "placement", "cpu_threads", "batch_threads",
                  "expert_cache_mib", "kv_cache_type")
 MAX_CHOICES = 256
@@ -139,6 +140,14 @@ class EngineChoices:
         return entries
 
     @staticmethod
+    def projector_machine(machine: dict | None, projector: str | None) -> dict | None:
+        if machine is None or projector is None:
+            return machine
+        path = Path(projector).resolve(strict=True)
+        info = path.stat()
+        return {**machine, "mmproj": {"path": str(path), "size": info.st_size, "mtime_ns": info.st_mtime_ns}}
+
+    @staticmethod
     def key(model: Path, kv_cache_type: str, machine: dict) -> str:
         info = model.stat()
         machine = dict(machine)
@@ -158,6 +167,12 @@ class EngineChoices:
                 machine.pop("causal")
         identity = {"model": str(model.resolve()), "size": info.st_size, "mtime_ns": info.st_mtime_ns,
                     "kv_cache_type": kv_cache_type, "machine": machine}
+        shards = model_shards(model)
+        if len(shards) > 1:
+            identity["shards"] = []
+            for shard in shards[1:]:
+                part = shard.stat()
+                identity["shards"].append([str(shard.resolve()), part.st_size, part.st_mtime_ns])
         return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
     def lookup(self, model: Path, kv_cache_type: str, machine: dict | None) -> dict | None:
@@ -165,7 +180,8 @@ class EngineChoices:
             return None
         try:
             key = self.key(model, kv_cache_type, machine)
-        except OSError:
+        except (OSError, ValueError) as exc:
+            LOG.info("Cannot identify model files for a saved engine choice: %s", exc)
             return None
         with self.lock:
             entry = self.entries.get(key)
@@ -276,8 +292,8 @@ class AutoTuner:
             self.report.update(fields)
 
     def start(self, data: dict) -> dict:
-        if set(data) - {"model", "goal", "include_hybrid", "placement", "kv_cache_type", "confirm", "context"}:
-            raise ValueError("Auto Tune accepts model, goal, include_hybrid, placement, kv_cache_type, context and confirm.")
+        if set(data) - {"model", "goal", "include_hybrid", "placement", "kv_cache_type", "confirm", "context", "mmproj"}:
+            raise ValueError("Auto Tune accepts model, goal, include_hybrid, placement, kv_cache_type, context, mmproj and confirm.")
         if data.get("confirm") is not True:
             raise ValueError("Confirm that Auto Tune may unload the model and run local benchmarks.")
         goal = data.get("goal", "balanced")
@@ -291,6 +307,11 @@ class AutoTuner:
             raise ValueError("Choose a local GGUF model before tuning.")
         runtime = self.runtime()
         current = runtime.status()
+        projector = data.get("mmproj", current.get("mmproj") if current.get("model") == model else None)
+        if projector is not None and (not isinstance(projector, str) or not projector.strip() or len(projector) > 4096):
+            raise ValueError("Choose a valid vision projector path.")
+        if projector is not None and hybrid is True:
+            raise ValueError("Hybrid Auto Tune is not qualified with a vision projector.")
         if cache not in ("f16", "q8_0") or (cache != "f16" and current["backend_kind"] != "llama.cpp"):
             raise ValueError("Select a supported KV cache precision; Q8 requires the official llama.cpp backend.")
         if self.closed or runtime.closed or self.active or current["chat_busy"] or current["state"] in ("loading", "stopping"):
@@ -317,7 +338,7 @@ class AutoTuner:
                 if "context" in data:
                     raise ValueError("Requested tuning context exceeds the advertised model limit.")
                 target_context = limit
-        hybrid_possible = current["hybrid_available"] and placement == "auto" and self.compatible(metadata)
+        hybrid_possible = projector is None and current["hybrid_available"] and placement == "auto" and self.compatible(metadata)
         if hybrid and not hybrid_possible:
             raise ValueError("Hybrid trials require an installed compatible MoE profile and automatic placement.")
         # By default every engine this installation supports for the model is measured.
@@ -326,10 +347,10 @@ class AutoTuner:
         if available < min(4 * 1024 ** 3, total // 10):
             raise RuntimeError("Insufficient available RAM safety reserve. Free memory before starting Auto Tune.")
         hardware = self.hardware()
-        cache_banks = [] if hy4 else native_cache_banks(
+        cache_banks = [] if hy4 or projector is not None else native_cache_banks(
             hardware, supported=current.get("native_cache_available", False),
             compatible=self.compatible(metadata), placement=placement, kv_cache_type=cache)
-        strata = (not hy4 and data.get("include_hybrid") is not False and self.compatible(metadata) and
+        strata = (projector is None and not hy4 and data.get("include_hybrid") is not False and self.compatible(metadata) and
                   runtime.strata.eligible(model, hardware, placement, cache) and
                   (target_context is None or target_context <= runtime.strata.data["maximum_context"]))
         maximum = min(limit, self.maximum, 32768 if goal == "balanced" else self.maximum)
@@ -341,7 +362,7 @@ class AutoTuner:
         elif hy4:
             contexts = list(HY4_CONTEXTS)
         causal = False
-        if (not hy4 and runtime.causal.data is not None and data.get("include_hybrid") is not False and
+        if (projector is None and not hy4 and runtime.causal.data is not None and data.get("include_hybrid") is not False and
                 placement == "auto" and cache == "f16"):
             machine = self.machine() if self.machine is not None else None
             causal = runtime.causal.eligible(model, metadata, machine, min(contexts[-1], 131072))
@@ -357,6 +378,7 @@ class AutoTuner:
                 "causal_candidate": causal,
                 "target_context": target_context,
                 "kv_cache_type": cache,
+                "mmproj": projector,
                 "progress": None, "trials": [], "recommendation": None, "error": None,
                 "hardware": {**hardware, "logical_cpus": self.cpu_count(), "ram_total_bytes": total,
                              "ram_available_at_start_bytes": available},
@@ -365,7 +387,7 @@ class AutoTuner:
             }
             self.worker = threading.Thread(
                 target=self._run, args=(runtime, model, contexts, placement, hybrid, metadata, previous, cache, goal,
-                                       data.get("include_hybrid") is False, cache_banks, strata, causal),
+                                       data.get("include_hybrid") is False, cache_banks, strata, causal, projector),
                 daemon=True)
             self.worker.start()
         return self.snapshot()
@@ -506,13 +528,25 @@ class AutoTuner:
         thread.start()
         try:
             hy4 = getattr(runtime, "hy4_active", False)
-            connection.request("POST", "/v1/chat/completions", json.dumps({
+            payload = {
                 "model": "local-model", "messages": [{"role": "user", "content": prompt}],
                 "stream": True, "max_tokens": 384 if hy4 else 128, "temperature": 0, "seed": 42, "cache_prompt": False,
                 "chat_template_kwargs": {"enable_thinking": False}, "stream_options": {"include_usage": True},
                 **({"reasoning_effort": "low"} if runtime.backend_kind == "llama.cpp" and not hy4 else {}),
-            }), {"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+            }
+            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
+            connection.request("POST", "/v1/chat/completions", json.dumps(payload), headers)
             response = connection.getresponse()
+            if response.status == 500 and payload.get("reasoning_effort") == "low":
+                raw = response.read(64 * 1024 + 1)
+                body = raw.decode(errors="replace")
+                if (len(raw) > 64 * 1024 or
+                        "Conflicting thinking settings: enable_thinking=false with reasoning_effort=low" not in body):
+                    raise TrialError(f"Trial HTTP {response.status}: {body[:1000]}")
+                LOG.info("Model chat template rejected low reasoning with thinking disabled; retrying with off.")
+                payload["reasoning_effort"] = "off"
+                connection.request("POST", "/v1/chat/completions", json.dumps(payload), headers)
+                response = connection.getresponse()
             if response.status != 200:
                 raise TrialError(f"Trial HTTP {response.status}: {response.read(1000).decode(errors='replace')}")
             for line in response:
@@ -643,6 +677,7 @@ class AutoTuner:
             return False
         if hy4:
             machine = self.runtime().hy4_machine(machine)
+        machine = EngineChoices.projector_machine(machine, selected["settings"].get("mmproj"))
         settings = {key: selected["settings"][key] for key in CHOICE_FIELDS}
         identifier = profiles.identify(settings)
         if identifier is None:
@@ -686,7 +721,7 @@ class AutoTuner:
     def _run(self, runtime, model: str, contexts: list[int], placement: str, hybrid: bool,
              metadata: dict, previous: dict | None, cache: str, goal: str = "balanced",
              standard_only: bool = False, cache_banks: list[int] | None = None, strata: bool = False,
-             causal: bool = False) -> None:
+             causal: bool = False, projector: str | None = None) -> None:
         original_budget = runtime.hybrid_context
         selected = None
         remembered = False
@@ -698,7 +733,7 @@ class AutoTuner:
                 settings = {**profiles.settings("standard-cpu" if placement == "cpu" else "standard-auto"),
                             "model": model, "context": context, "cpu_threads": min(8, self.cpu_threads()),
                             "batch_threads": min(16, self.cpu_count()), "fit_target_mib": 1024,
-                            "kv_cache_type": cache, "expert_cache_mib": 0}
+                            "kv_cache_type": cache, "expert_cache_mib": 0, "mmproj": projector}
                 if hy4:
                     settings.update(cpu_threads=min(16, self.cpu_count()), fit_target_mib=HY4_FIT_MIB)
                 trial = self._trial(runtime, settings)
@@ -806,7 +841,8 @@ class AutoTuner:
                               and not remembered else original_budget)
                     if remembered:
                         # Load through Automatic so the remembered choice is what users get from now on.
-                        self._apply(runtime, {"model": model, "execution_mode": "auto", "kv_cache_type": cache},
+                        self._apply(runtime, {"model": model, "execution_mode": "auto", "kv_cache_type": cache,
+                                              "mmproj": projector},
                                     budget, restoring=False, expected=settings)
                     else:
                         self._apply(runtime, settings, budget, restoring=selected is None)

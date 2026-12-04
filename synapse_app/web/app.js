@@ -9,6 +9,7 @@ import { bindEngineSelection, bindReasoningEffort, bindSettingsTabs, contextEdit
 
 const el = (id) => document.getElementById(id);
 let status = null;
+let networkAccess = null;
 let controller = null;
 let actionPending = false;
 let history = [];
@@ -16,6 +17,7 @@ let settingsInitialized = false;
 let hybridVariant = "auto";
 let browserLocation = null;
 let browserBusy = false;
+let browserTarget = "model";
 let appliedTuningAt = null;
 let statusTimer = null;
 let statusPolling = false;
@@ -37,6 +39,7 @@ el("context").addEventListener("input", () => {
 el("expert-cache").addEventListener("input", () => {
   hybridCacheModel = el("model").value.trim();
 });
+el("model").addEventListener("input", () => { el("mmproj").value = ""; });
 
 function hasExplicitContext() {
   return explicitContextForModel(autoContextModel, el("model").value);
@@ -83,13 +86,14 @@ function controls() {
   el("tuning-goal").disabled = tuning || actionPending;
   el("tuning-consent").disabled = tuning || actionPending;
   el("browse-models").disabled = active || actionPending || browserBusy;
+  el("browse-projector").disabled = active || actionPending || browserBusy;
   el("precheck-model").disabled = !status || actionPending || modelPrecheck.busy || !el("model").value.trim();
   for (const button of el("model-browser").querySelectorAll("button")) {
     button.disabled = active || actionPending || browserBusy;
   }
   el("browser-path").disabled = active || actionPending || browserBusy;
   if (browserLocation && !browserLocation.parent) el("browser-up").disabled = true;
-  for (const id of ["model", "context", "placement", "kv-cache-type", "cpu-threads", "batch-threads", "cpu-poll", "host-op-offload", "op-offload-min-batch", "load-mode", "expert-cache", "fit-target", "draft-type", "draft-model", "draft-tokens"]) {
+  for (const id of ["model", "mmproj", "context", "placement", "kv-cache-type", "cpu-threads", "batch-threads", "cpu-poll", "host-op-offload", "op-offload-min-batch", "load-mode", "expert-cache", "fit-target", "draft-type", "draft-model", "draft-tokens"]) {
     el(id).disabled = active || actionPending;
   }
   el("execution-mode").disabled = active || actionPending;
@@ -311,6 +315,7 @@ el("start-tuning").addEventListener("click", async () => {
     status = await request("/api/v1/tuning/start", tuningPayload({
       model: el("model").value, goal: el("tuning-goal").value, placement: el("placement").value,
       kv_cache_type: el("kv-cache-type").value,
+      mmproj: el("mmproj").value.trim() || null,
       confirm: el("tuning-consent").checked,
     }, el("execution-mode").value));
     renderStatus();
@@ -390,6 +395,7 @@ async function refreshLibrary() {
         !!status?.tuning?.active;
       action.addEventListener("click", () => {
         el("model").value = model.path;
+        el("mmproj").value = data.models.find((item) => item.path === model.path)?.projector_path || "";
         modelPrecheck.invalidate();
         selectTab(el("tab-model"));
         el("model").focus();
@@ -413,7 +419,8 @@ async function refreshLibrary() {
       details.textContent = `${(model.size / 1024 ** 3).toFixed(2)} GiB download · ${model.license} · ${model.installed ? "Local file found (not reverified)" : "Not downloaded"}`;
       const evidence = document.createElement("p");
       evidence.className = "hint";
-      evidence.textContent = model.evidence;
+      evidence.textContent = model.evidence + (model.installed && model.projector && !model.projector_path
+        ? " Local bundle is not verified for automatic pairing; select its matching projector manually." : "");
       const source = document.createElement("a");
       source.href = `https://huggingface.co/${model.repo}`;
       source.target = "_blank";
@@ -428,13 +435,14 @@ async function refreshLibrary() {
       action.addEventListener("click", async () => {
         if (model.installed) {
           el("model").value = model.path;
+          el("mmproj").value = model.projector_path || "";
           modelPrecheck.invalidate();
           selectTab(el("tab-model"));
           el("model").focus();
           return;
         }
         const destination = el("library-directory").value.trim();
-        if (!window.confirm(`Download ${model.name} (${(model.size / 1024 ** 3).toFixed(2)} GiB) to ${destination}?\n\nReview the ${model.license} model license before continuing.`)) return;
+        if (!window.confirm(`Download ${model.name} (${(model.size / 1024 ** 3).toFixed(2)} GiB) to ${destination}?\n\n${model.evidence}\n\nReview the ${model.license} model license before continuing.`)) return;
         try {
           await request("/api/v1/models/download", { model: model.id, directory: destination, confirm: true });
           refreshLibrary();
@@ -502,11 +510,14 @@ async function browseModels(path) {
       button.addEventListener("click", () => {
         if (entry.directory) browseModels(entry.path);
         else {
-          el("model").value = entry.path;
-          modelPrecheck.invalidate();
-          modelPrecheck.check();
+          el(browserTarget).value = entry.path;
+          if (browserTarget === "model") {
+            el("mmproj").value = "";
+            modelPrecheck.invalidate();
+            modelPrecheck.check();
+          }
           el("model-browser").hidden = true;
-          el("model").focus();
+          el(browserTarget).focus();
         }
       });
       item.append(button);
@@ -525,10 +536,19 @@ async function browseModels(path) {
   }
 }
 
-el("browse-models").addEventListener("click", () => browseModels(el("model").value.trim() || undefined));
+el("browse-models").addEventListener("click", () => {
+  browserTarget = "model";
+  el("model-browser").querySelector("h4").textContent = "Choose a local model";
+  browseModels(el("model").value.trim() || undefined);
+});
+el("browse-projector").addEventListener("click", () => {
+  browserTarget = "mmproj";
+  el("model-browser").querySelector("h4").textContent = "Choose a vision projector";
+  browseModels(el("mmproj").value.trim() || el("model").value.trim() || undefined);
+});
 el("close-browser").addEventListener("click", () => {
   el("model-browser").hidden = true;
-  el("browse-models").focus();
+  el(browserTarget === "model" ? "browse-models" : "browse-projector").focus();
 });
 el("browser-go").addEventListener("click", () => browseModels(el("browser-path").value.trim()));
 el("browser-home").addEventListener("click", () => browseModels());
@@ -620,7 +640,13 @@ document.addEventListener("visibilitychange", () => {
 });
 
 el("endpoint").value = `${window.location.origin}/v1`;
-el("connect-example").textContent = `import json
+
+function renderConnectExample() {
+  const headers = { "Content-Type": "application/json" };
+  if (networkAccess?.network_access && networkAccess.token) {
+    headers.Authorization = `Bearer ${networkAccess.token}`;
+  }
+  el("connect-example").textContent = `import json
 from urllib.request import Request, urlopen
 
 request = Request(
@@ -629,10 +655,69 @@ request = Request(
         "model": "local-model",
         "messages": [{"role": "user", "content": "Hello!"}]
     }).encode(),
-    headers={"Content-Type": "application/json"}
+    headers=${JSON.stringify(headers, null, 2)}
 )
 with urlopen(request) as response:
     print(json.load(response)["choices"][0]["message"]["content"])`;
+}
+
+async function refreshNetworkAccess() {
+  try {
+    networkAccess = await request("/api/v1/network/access");
+    if (networkAccess.network_access) {
+      el("api-auth-value").textContent = "Bearer token for remote clients";
+      el("network-token-controls").hidden = false;
+      el("network-token").value = networkAccess.token;
+      el("network-access-note").textContent = "Remote devices need a token. Connections from this computer do not.";
+    } else {
+      el("api-auth-value").textContent = "Loopback only";
+      el("network-token-controls").hidden = true;
+      el("network-access-note").textContent = "This instance accepts connections only from this computer. Restart with a non-loopback --host to enable LAN access.";
+    }
+  } catch {
+    networkAccess = null;
+    el("api-auth-value").textContent = "Token required remotely";
+    el("network-token-controls").hidden = true;
+    el("network-access-note").textContent = "Token settings are available only from a browser on the SYNAPSE host. Open this page there to view or rotate the remote token.";
+  }
+  renderConnectExample();
+}
+
+el("show-network-token").addEventListener("click", () => {
+  const input = el("network-token");
+  const showing = input.type === "text";
+  input.type = showing ? "password" : "text";
+  el("show-network-token").textContent = showing ? "Show" : "Hide";
+  el("show-network-token").setAttribute("aria-pressed", String(!showing));
+});
+
+el("copy-network-token").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(el("network-token").value);
+    el("copy-network-token").textContent = "Copied";
+    window.setTimeout(() => { el("copy-network-token").textContent = "Copy"; }, 1500);
+  } catch (error) {
+    el("network-access-note").textContent = `Clipboard unavailable. Select and copy the token manually. ${error.message}`;
+  }
+});
+
+el("rotate-network-token").addEventListener("click", async () => {
+  const button = el("rotate-network-token");
+  button.disabled = true;
+  try {
+    networkAccess = await request("/api/v1/network/access/rotate", {});
+    el("network-token").value = networkAccess.token;
+    el("network-access-note").textContent = "New token generated. Existing remote clients must be updated.";
+    renderConnectExample();
+  } catch (error) {
+    el("network-access-note").textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+renderConnectExample();
+refreshNetworkAccess();
 el("copy-example").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(el("connect-example").textContent);
@@ -664,6 +749,7 @@ el("load-form").addEventListener("submit", async (event) => {
     }
     const settings = {
       model: el("model").value,
+      mmproj: el("mmproj").value.trim() || null,
       execution_mode: el("execution-mode").value,
       hybrid_variant: hybridVariant,
       context: Number(el("context").value),

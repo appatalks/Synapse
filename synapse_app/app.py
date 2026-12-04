@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import deque
 from functools import lru_cache
 import hashlib
@@ -11,6 +12,7 @@ import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from importlib.resources import files
+import ipaddress
 import json
 import logging
 import os
@@ -58,6 +60,7 @@ HYBRID_VERIFICATION_TIMEOUT = 60
 KV_VERIFICATION_TIMEOUT = 60
 SPECULATION_VERIFICATION_TIMEOUT = 60
 NATIVE_CACHE_VERIFICATION_TIMEOUT = 60
+PROJECTOR_VERIFICATION_TIMEOUT = 60
 HYBRID_CHECK_LABELS = {
     "hybrid": "hybrid dispatcher activation", "coverage": "full routed-layer coverage",
     "context": "actual context size", "direct": "direct transfers", "registered": "host-memory registration",
@@ -618,6 +621,8 @@ class Runtime:
         self.kv_cache_verified = False
         self.flash_attention_verified: bool | None = None
         self.draft_model: str | None = None
+        self.mmproj: str | None = None
+        self.mmproj_verified = False
         self.draft_type = "none"
         self.draft_tokens = 9
         self.speculation_verified = False
@@ -760,6 +765,8 @@ class Runtime:
                 waiting.append("Native GPU expert-cache allocation")
             if self.draft_model is not None and self.backend_kind == "llama.cpp" and not self.speculation_verified:
                 waiting.append(f"{self.draft_type.upper()} speculative decoder activation")
+            if self.mmproj is not None and not self.mmproj_verified:
+                waiting.append("vision projector activation")
             if self.causal_active:
                 waiting.extend(sorted({"context", "microbatch", "causal", "kv", "gpu", "execution"} -
                                       self.causal_markers))
@@ -868,6 +875,8 @@ class Runtime:
                 "kv_cache_verified": self.kv_cache_verified,
                 "flash_attention_verified": self.flash_attention_verified,
                 "draft_model": self.draft_model,
+                "mmproj": self.mmproj,
+                "mmproj_verified": self.mmproj_verified,
                 "draft_type": self.draft_type,
                 "draft_tokens": self.draft_tokens,
                 "logical_cpus": len(available_cpus()),
@@ -896,6 +905,7 @@ class Runtime:
         if data.get("draft_model") not in (None, "") or data.get("draft_type", "none") != "none":
             return None
         machine = self.machine()
+        machine = _tuning.EngineChoices.projector_machine(machine, data.get("mmproj") or None)
         if hy4 and machine is not None:
             machine = self.hy4_machine(machine)
         entry = self.engine_choices.lookup(model, data.get("kv_cache_type", "f16"), machine)
@@ -1040,9 +1050,19 @@ class Runtime:
     def load(self, data: dict, *, remember: bool = True) -> None:
         model_value = data.get("model")
         model = readable_gguf(model_value, "Model")
+        projector_value = data.get("mmproj")
+        projector = readable_gguf(projector_value, "Vision projector") if projector_value not in (None, "") else None
+        if projector is not None and projector.samefile(model):
+            raise AppError(400, "The vision projector must be a separate GGUF file.")
+        if projector is not None and self.backend_kind != "llama.cpp":
+            raise AppError(400, "Vision projectors require a supported official llama.cpp backend.")
+        if projector is not None:
+            data = {**data, "mmproj": str(projector)}
         mode = data.get("execution_mode", self.default_execution_mode)
         if mode not in ("auto", "standard", "hybrid", "strata", "causal"):
             raise AppError(400, "Execution mode must be auto, standard, hybrid, or an installed provider.")
+        if projector is not None and mode not in ("auto", "standard"):
+            raise AppError(400, "Vision projectors are currently supported with Standard execution only.")
         variant = data.get("hybrid_variant", "auto")
         if variant not in ("auto", "classic", "hosted"):
             raise AppError(400, "Hybrid variant must be auto, classic, or hosted.")
@@ -1092,7 +1112,7 @@ class Runtime:
             if moe_layout(metadata) is None:
                 raise AppError(400, "Strata requires a complete routed-MoE descriptor.")
         selection = self._select_execution(metadata, model.stat().st_size,
-                                           "standard" if strata or causal or hy4 else learned["execution_mode"] if learned else mode, learned)
+                                           "standard" if strata or causal or hy4 or projector is not None else learned["execution_mode"] if learned else mode, learned)
         if learned is not None and selection["hybrid"] != (learned["execution_mode"] == "hybrid"):
             learned = None
             selection = self._select_execution(metadata, model.stat().st_size, mode)
@@ -1104,6 +1124,8 @@ class Runtime:
         transfer, selected_cache_mib = selection["transfer"], selection["cache_mib"]
         layout, planned_context = selection["layout"], selection["context"]
         reason = selection["reason"]
+        if projector is not None and mode == "auto" and learned is None:
+            reason = "Vision projectors use Standard execution; accelerated profiles are not qualified with projectors."
         selected_experts = 0
         selected_plan_sha256 = None
         if mode == "hybrid" and not hybrid:
@@ -1139,6 +1161,8 @@ class Runtime:
         draft_value = data.get("draft_model")
         draft_type = data.get("draft_type", "dflash" if draft_value not in (None, "") else "none")
         draft_tokens = data.get("draft_tokens", 4 if draft_type == "mtp" else 9)
+        if projector is not None and (hy4 or strata or causal or expert_cache_mib or draft_type != "none"):
+            raise AppError(400, "Vision projectors are not qualified with providers, expert caches or speculative decoding.")
         if hy4 and (type(context) is not int or not _tuning.HY4_CONTEXTS[0] <= context <= _tuning.HY4_CONTEXTS[-1] or
                     placement != "auto" or kv_cache_type != "f16" or expert_cache_mib != 0 or
                     load_mode != "auto" or draft_type != "none" or draft_value not in (None, "") or
@@ -1278,6 +1302,8 @@ class Runtime:
             ]
             if selected_executable.lower().endswith(".py"):
                 command.insert(0, sys.executable)
+            if projector is not None:
+                command += ["--mmproj", str(projector)]
             if self.backend_kind == "llama.cpp":
                 command += ["--slots"]
             if hybrid:
@@ -1443,6 +1469,8 @@ class Runtime:
             self.kv_cache_verified = False
             self.flash_attention_verified = None
             self.draft_model = str(draft) if draft is not None else None
+            self.mmproj = str(projector) if projector is not None else None
+            self.mmproj_verified = False
             self.draft_type = draft_type
             self.draft_tokens = draft_tokens
             self.speculation_verified = False
@@ -1486,6 +1514,8 @@ class Runtime:
                                           else line.rstrip().replace(key, "[redacted]"))[:2000])
                         self.last_output_at = time.monotonic()
                         lower = line.lower()
+                        if self.mmproj is not None and "loaded multimodal model" in lower and self.mmproj in line:
+                            self.mmproj_verified = True
                         if self.hy4_active:
                             if "tensor per_layer_token_embd.weight " in lower and "lazy read enabled" in lower:
                                 self.hy4_markers.add("engram")
@@ -1738,6 +1768,8 @@ class Runtime:
                                     self.loading_phase = "Verifying Q8 cache and Flash Attention"
                                 if verify_speculation and not self.speculation_verified:
                                     self.loading_phase = f"Verifying {self.draft_type.upper()} speculative decoding"
+                                if self.mmproj is not None and not self.mmproj_verified:
+                                    self.loading_phase = "Verifying vision projector"
                         if verify_speculation:
                             slots = self._backend_slots(port, key, timeout=1)
                             if not all(slot.get("speculative") is True for slot in slots):
@@ -1776,6 +1808,7 @@ class Runtime:
                                         {"context", "microbatch", "causal", "kv", "gpu", "execution"} <= self.causal_markers)) and
                                     (self.kv_cache_type != "q8_0" or
                                      (self.kv_cache_verified and self.flash_attention_verified is True)) and
+                                    (self.mmproj is None or self.mmproj_verified) and
                                     (not verify_speculation or self.speculation_verified)):
                                 self.state = "ready"
                                 if self.remember_load:
@@ -1811,9 +1844,13 @@ class Runtime:
                     hy4_expired = (self.hy4_active and self.backend_ready_at is not None and
                                    time.monotonic() - self.backend_ready_at >= SPECULATION_VERIFICATION_TIMEOUT and
                                    not HY4_MARKERS <= self.hy4_markers)
+                    projector_expired = (self.mmproj is not None and not self.mmproj_verified and
+                                         self.backend_ready_at is not None and
+                                         time.monotonic() - self.backend_ready_at >= PROJECTOR_VERIFICATION_TIMEOUT)
                     if (self.process is process and self.state == "loading"
                             and (time.monotonic() >= deadline or verification_expired or cache_expired or
-                                 speculation_expired or native_cache_expired or strata_expired or causal_expired or hy4_expired)):
+                                 speculation_expired or native_cache_expired or strata_expired or causal_expired or hy4_expired or
+                                 projector_expired)):
                         self._terminate(process)
                         self.state = "error"
                         missing = ", ".join(sorted(self.required_hybrid_markers - self.hybrid_markers))
@@ -1842,6 +1879,8 @@ class Runtime:
                             self.error = "Strata provider verification timed out. No native or target-only fallback was accepted."
                         if self.causal_active:
                             self.error = "Provider verification timed out. No unverified execution fallback was accepted."
+                        if self.mmproj is not None and not self.mmproj_verified:
+                            self.error = "Vision projector activation was not confirmed. No text-only fallback was accepted."
                         LOG.error("%s", self.error)
                         return
             time.sleep(0.2)
@@ -1904,6 +1943,8 @@ class Runtime:
                 self.error = None
                 self.readiness_error = None
                 self.model = None
+                self.mmproj = None
+                self.mmproj_verified = False
                 self.resources = None
                 self.resource_error = None
                 self.cpu_sample = None
@@ -1943,10 +1984,11 @@ class AppServer(ThreadingHTTPServer):
 
     def __init__(self, address: tuple[str, int], runtime: Runtime, *, update_checks: bool = True,
                  tuning_store: Path | None = None, model_library_dir: str | None = None,
-                 model_search_roots: list[str] | None = None):
+         model_search_roots: list[str] | None = None, access_token: str | None = None):
         self.choices = _tuning.EngineChoices(tuning_store.parent / "engine-choices.json" if tuning_store else None)
         self._gpus: list[dict] | None = None
         self.runtime = runtime
+        self.access_token = access_token
         self.operation_lock = threading.RLock()
         self.chat_queue: deque[object] = deque()
         self.closing = threading.Event()
@@ -2093,18 +2135,61 @@ class Handler(BaseHTTPRequestHandler):
 
     def _guard(self) -> None:
         port = self.server.server_address[1]
-        hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        destination = self.connection.getsockname()[0]
+        destination_host = f"[{destination}]" if ":" in destination else destination
+        hosts = {f"{destination_host}:{port}"}
+        try:
+            if ipaddress.ip_address(destination).is_loopback:
+                hosts.add(f"localhost:{port}")
+        except ValueError:
+            pass
         if self.headers.get("Host") not in hosts:
-            raise AppError(403, "Only the local application host is allowed.")
+            raise AppError(403, "The request host does not match the connected address.")
         origin = self.headers.get("Origin")
         if origin is not None and origin not in {f"http://{host}" for host in hosts}:
             raise AppError(403, "Cross-origin requests are not allowed.")
         if self.headers.get("Sec-Fetch-Site") == "cross-site":
             raise AppError(403, "Cross-site requests are not allowed.")
+        if self.server.access_token is not None and not self._is_local_client() and not self._authorized():
+            raise AppError(401, "Network access requires authentication.")
 
-    def _send(self, status: int, body: bytes, content_type: str) -> None:
+    def _is_local_client(self) -> bool:
+        try:
+            peer = ipaddress.ip_address(self.client_address[0])
+            destination = ipaddress.ip_address(self.connection.getsockname()[0])
+        except ValueError:
+            return False
+        return peer.is_loopback or (not destination.is_unspecified and peer == destination)
+
+    def _require_local_client(self) -> None:
+        if not self._is_local_client():
+            raise AppError(403, "Network token settings are available only from this computer.")
+
+    def _authorized(self) -> bool:
+        authorization = self.headers.get("Authorization", "")
+        scheme, separator, credentials = authorization.partition(" ")
+        if not separator:
+            return False
+        if scheme.lower() == "bearer":
+            supplied = credentials
+        elif scheme.lower() == "basic":
+            try:
+                decoded = base64.b64decode(credentials, validate=True).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                return False
+            username, separator, supplied = decoded.partition(":")
+            if not separator or username != "synapse":
+                return False
+        else:
+            return False
+        return secrets.compare_digest(supplied.encode("utf-8"), self.server.access_token.encode("ascii"))
+
+    def _send(self, status: int, body: bytes, content_type: str,
+              extra_headers: dict[str, str] | None = None) -> None:
         self.send_response(status)
         self._headers(content_type)
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -2119,8 +2204,8 @@ class Handler(BaseHTTPRequestHandler):
                          "style-src 'self'; img-src 'self'; frame-ancestors 'none'; "
                          "base-uri 'none'; form-action 'none'")
 
-    def _json(self, status: int, data: dict) -> None:
-        self._send(status, json.dumps(data).encode(), "application/json; charset=utf-8")
+    def _json(self, status: int, data: dict, extra_headers: dict[str, str] | None = None) -> None:
+        self._send(status, json.dumps(data).encode(), "application/json; charset=utf-8", extra_headers)
 
     def _body(self) -> dict:
         if self.headers.get("Transfer-Encoding"):
@@ -2158,7 +2243,19 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._guard()
             path = urlsplit(self.path).path
-            if method == "GET" and path == "/api/v1/status":
+            if method == "GET" and path == "/api/v1/network/access":
+                self._require_local_client()
+                self._json(200, {"network_access": self.server.access_token is not None,
+                                 "token": self.server.access_token})
+            elif method == "POST" and path == "/api/v1/network/access/rotate":
+                self._require_local_client()
+                if self._body():
+                    raise AppError(400, "Token rotation accepts an empty JSON object.")
+                if self.server.access_token is None:
+                    raise AppError(409, "Network access is disabled. Restart with a non-loopback --host first.")
+                self.server.access_token = secrets.token_urlsafe(32)
+                self._json(200, {"network_access": True, "token": self.server.access_token})
+            elif method == "GET" and path == "/api/v1/status":
                 self._json(200, self.server.status())
             elif method == "GET" and path == "/api/v1/models/library":
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
@@ -2208,6 +2305,13 @@ class Handler(BaseHTTPRequestHandler):
             elif method == "POST" and path == "/api/v1/tuning/start":
                 data = self._body()
                 data["model"] = str(readable_gguf(data.get("model"), "Model"))
+                if data.get("mmproj") not in (None, ""):
+                    projector = readable_gguf(data["mmproj"], "Vision projector")
+                    if projector.samefile(data["model"]):
+                        raise AppError(400, "The vision projector must be a separate GGUF file.")
+                    data["mmproj"] = str(projector)
+                elif "mmproj" in data:
+                    data["mmproj"] = None
                 try:
                     with self.server.operation_lock:
                         if self.server.chat_queue:
@@ -2299,7 +2403,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise AppError(404, "Endpoint not found.")
         except AppError as exc:
             self.close_connection = True
-            self._json(exc.status, {"error": {"message": str(exc), "type": "vrambridge_error"}})
+            headers = {"WWW-Authenticate": 'Basic realm="SYNAPSE", charset="UTF-8"'} if exc.status == 401 else None
+            self._json(exc.status, {"error": {"message": str(exc), "type": "vrambridge_error"}}, headers)
         except (BrokenPipeError, ConnectionResetError):
             LOG.info("Local client disconnected.")
         except (OSError, http.client.HTTPException) as exc:
@@ -2530,6 +2635,8 @@ def main() -> None:
     parser.add_argument("--hybrid-profile", type=Path,
                         help="optional Linux/CUDA experimental installation JSON; legacy VRAMBridge profiles are supported")
     parser.add_argument("--port", type=int, default=8080, help="local app port; 0 chooses a free port")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="IPv4 bind address; non-loopback addresses require an access token")
     parser.add_argument("--stop", action="store_true",
                         help="gracefully stop the local SYNAPSE app and its owned model backend on --port")
     parser.add_argument("--configure-pi", action="store_true",
@@ -2541,6 +2648,12 @@ def main() -> None:
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
+    try:
+        bind_address = ipaddress.ip_address(args.host)
+    except ValueError:
+        parser.error("--host must be an IPv4 address")
+    if bind_address.version != 4:
+        parser.error("--host must be an IPv4 address")
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     if args.check_pi:
         if args.stop or args.configure_pi:
@@ -2614,12 +2727,14 @@ def main() -> None:
                     any(not isinstance(root, str) or not Path(root).expanduser().is_absolute()
                         for root in search_roots)):
                 raise ValueError("Model search roots must be a list of absolute paths.")
-        server = AppServer(("127.0.0.1", args.port), runtime, update_checks=not args.no_update_check,
+        access_token = None if bind_address.is_loopback else secrets.token_urlsafe(32)
+        server = AppServer((str(bind_address), args.port), runtime, update_checks=not args.no_update_check,
                            tuning_store=user_config_dir() / "tuning.json", model_library_dir=library_dir,
-                           model_search_roots=search_roots)
+                           model_search_roots=search_roots, access_token=access_token)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"Cannot start local app: {exc}\n")
-    url = f"http://127.0.0.1:{server.server_address[1]}"
+    url_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
+    url = f"http://{url_host}:{server.server_address[1]}"
 
     def shutdown(signum: int, frame: object) -> None:
         threading.Thread(target=server.shutdown_app, daemon=True).start()
@@ -2629,6 +2744,9 @@ def main() -> None:
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, shutdown)
     print(f"SYNAPSE: {url}", flush=True)
+    if access_token is not None:
+        print(f"Listening on {args.host}:{server.server_address[1]} with network authentication enabled.", flush=True)
+        print(f"Network access token (valid until shutdown): {access_token}", flush=True)
     if not runtime.executable:
         LOG.warning("llama-server not found. The UI will show backend setup instructions.")
     if not args.no_browser and not webbrowser.open(url):
@@ -2639,7 +2757,8 @@ def main() -> None:
         runtime.stop(closing=True)
         server.server_close()
     if server.restart_requested and not server.stop_requested:
-        os.execv(sys.executable, [sys.executable, *sys.argv, "--port", str(server.server_address[1]), "--no-browser"])
+        os.execv(sys.executable, [sys.executable, *sys.argv, "--host", str(bind_address),
+                                 "--port", str(server.server_address[1]), "--no-browser"])
 
 
 if __name__ == "__main__":

@@ -65,6 +65,7 @@ export function modelLoadPayload(settings, status, explicitContext = false, expl
     model: settings.model, execution_mode: settings.execution_mode, kv_cache_type: settings.kv_cache_type,
     draft_type: settings.draft_type, draft_model: settings.draft_model, draft_tokens: settings.draft_tokens,
   };
+  if (settings.mmproj !== undefined) payload.mmproj = settings.mmproj;
   if (contextEditable(status, settings.execution_mode) && explicitContext) payload.context = settings.context;
   if (settings.execution_mode === "hybrid") Object.assign(payload, {
     cpu_threads: settings.cpu_threads, batch_threads: settings.batch_threads, cpu_poll: settings.cpu_poll,
@@ -152,6 +153,7 @@ export function restoreModelControls(status, initialized, control) {
     host_op_offload: "host-op-offload", op_offload_min_batch: "op-offload-min-batch",
     kv_cache_type: "kv-cache-type", load_mode: "load-mode", expert_cache_mib: "expert-cache",
     fit_target_mib: "fit-target", draft_model: "draft-model", draft_type: "draft-type", draft_tokens: "draft-tokens",
+    mmproj: "mmproj",
   };
   for (const [field, id] of Object.entries(fields)) control(id).value = String(settings[field] ?? "");
   control("allow-hybrid").checked = settings.execution_mode !== "standard";
