@@ -55,6 +55,9 @@ decoding. Auto Tune tests Standard with the selected projector and keeps its
 measurements separate from text-only measurements. Projector activation does
 not establish model or image-answer quality.
 
+Auto Tune now includes every split-model shard in its identity. Previously
+saved choices for split models must be measured again.
+
 ## Hybrid eligibility pre-check
 
 In **Chat → Model Controls**, select a local GGUF in the browser or enter its
