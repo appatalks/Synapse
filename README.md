@@ -29,7 +29,7 @@ broad quality qualifications:
 | --- | ---: | ---: | ---: |
 | Qwen4-35B-A3B Q4_K_M (unqualified candidate) | 73.30 tok/s | **112.71 tok/s** | **53.8%** |
 | Qwen4-35B-A3B BF16 GGUF (unqualified conversion) | **18.80 tok/s** | 15.27 tok/s | **-18.8%** |
-| Qwen4-35B-A3B official FP8 | Native block-scale support missing | Not measured | Not established |
+| Qwen4-35B-A3B official FP8 | Exact-F32 compatibility tested; compact native FP8 unavailable | Not measured | Not established |
 | GPT-OSS-120B MXFP4 | 25.69 tok/s | **39.46 tok/s** | **54%** |
 | Qwen3.8-Flash-Next IQ3_S | 25.39 tok/s | **43.88 tok/s** | **73%** |
 | GLM-4.5-Air 106B IQ4_XS | 12.67 tok/s | **17.28 tok/s** | **36%** |
@@ -52,9 +52,10 @@ Small/large GPU caches matched full-vocabulary logits at 640 Qwen4 positions,
 but cached-versus-uncached execution failed a strict numerical gate.
 Follow-up controls identified partial coverage and prefill-path differences
 in the earlier cross-family cache checks; additional matched controls now
-pass, but the original differences are not fully explained. These differences do
-not establish which output is more accurate; the gain is not a qualified
-production recommendation.
+pass. Subsequent precision-controlled research resolves CPU/CUDA text
+comparisons under a different execution profile, described below; it does
+not qualify the F16-KV timing row. Earlier differences do not establish which
+output is more accurate; the gain is not a qualified production recommendation.
 See the [installed-app methods and qualification results](https://github.com/appatalks/unified-memory-scheduler/blob/9d4f5c0a739e0620b0d9ac28ed42f693e61310fa/benchmarks/qwen4/installed-synapse-qualification.md).
 
 The [tested Qwen4 bundle](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/06c1bf24df22f0045948928730f4ac8169a81f30)
@@ -66,16 +67,38 @@ The BF16 row uses a research GGUF converted from the original checkpoint,
 with BF16/F32 tensors only, Standard automatic placement versus a 6 GiB
 native expert cache, and the same nine-request-per-arm protocol. The tested
 cache was **slower**, so it is not recommended for BF16. Five answer smokes
-per load passed, but a separate comparison against original Transformers
-logits failed the strict numerical gate; conversion and runtime qualification
-remain incomplete.
+per load passed. An earlier comparison against original Transformers logits
+failed the strict numerical gate. Subsequent original-coefficient/F32
+arithmetic controls pass, but use different settings from this timing row;
+a complete canonical BF16 source-tensor audit and production runtime
+qualification remain incomplete.
 
-The official FP8 checkpoint uses block scales that the tested native
-converter cannot preserve. Requantizing it to Q8 is not a substitute.
-The installer/backend update and original-format qualification are still
-required before claiming out-of-the-box support for the whole family.
-MTP and Strata remain unqualified.
-See the [BF16 measurements, corrected controls and FP8 blocker](https://github.com/appatalks/unified-memory-scheduler/blob/4565203d79a0e99572e4dac52908a4545d2976dd/benchmarks/qwen4/family-readiness.md).
+The official FP8 checkpoint uses 128-by-128 block scales that the tested
+automatic-precision converter cannot preserve as compact native FP8.
+An exact-decoding proof and tensor audits now support a **222 GB F32
+compatibility conversion** with unchanged decoded coefficient values.
+This is not compact native FP8 storage or the original runtime's dynamic
+FP8 activation quantization. Requantizing it to Q8 is not a substitute.
+
+**New text numerical results, not new speed claims:** Q4, canonical BF16,
+and exact-decoded FP8 each pass 384 full-vocabulary positions across three
+real prompts in default-off research precision controls. These use F32 KV,
+Flash Attention off, and verified CPU/CUDA coefficient-preserving matrix
+execution. Small/large cache and batched-prefill controls pass; CPU-only
+large-prefill checks also pass. Thresholds remain maximum absolute logit
+difference 0.01, relative L2 0.001, and identical top token. The final
+default-off Q4 CUDA control preserves its earlier baseline bit-exactly.
+Initial 16-position screens on Qwen3-Coder, many-expert Qwen3.8 and GPT-OSS
+also pass; these are not broad quality or cross-family speed qualifications.
+See the [precision results, methods and retained negative findings](https://github.com/appatalks/unified-memory-scheduler/blob/55675f3b794bf06c12bb0928f4a78a651c8e23ec/benchmarks/qwen4/family-readiness.md)
+and [per-position evidence](https://github.com/appatalks/unified-memory-scheduler/blob/55675f3b794bf06c12bb0928f4a78a651c8e23ec/benchmarks/qwen4/precision-results.json).
+
+The installer/backend update, precision-profile integration and installed-app
+performance qualification are still required before claiming out-of-the-box
+support for the whole family. A local fresh reinstall of Synapse 0.3.0rc1
+with an explicitly configured candidate passed Q4 chat and restart/reload
+smokes, but its F32 research profile was disabled. That is not a stock
+installer or all-format qualification. MTP and Strata remain unqualified.
 
 See the
 [recommended settings by model](docs/benchmarks/recommended-settings.md),
