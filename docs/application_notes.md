@@ -116,13 +116,29 @@ editable. Toggling back restores your in-page manual values for the same
 model. Changing engine turns speculative decoding off; reselect a compatible
 draft before loading if needed. No engine toggle unloads or reloads a model.
 
-**Context tokens** offers presets from 4K through 256K, plus **Custom...**
-for an exact value within the supported range (512-262,144 tokens). Saved
+**Context tokens** offers presets from 4K through 256K, an explicit
+**1M (experimental)** override, plus **Custom...** for an exact value within
+512-1,048,576 tokens. Saved
 non-preset values remain visible as Custom. Choosing a preset counts as an
 explicit context edit, just like typing a custom value; engine policy and
 model/backend capacity checks still apply. Unload the model before changing
 context. Presets do not guarantee that a context fits or is quality-qualified.
-The 1M research path is not yet a supported preset.
+Contexts above 256K require Standard official llama.cpp execution, F16
+attention cache, no speculative decoding, and a GGUF advertising at least
+the requested context. The backend must declare `--no-kv-offload`; Synapse
+uses host RAM for the attention cache and verifies CPU allocation, precision
+and the exact requested slot context before becoming ready. GPU-cache or
+shorter-context fallback is rejected. These restrictions also apply to custom
+values above 256K. Hybrid/provider paths retain their existing limits.
+
+**1M is not fully quality-qualified.** On the local RTX 5070 Ti 16GB,
+GPU-only F16 attention cache required 20 GiB and failed to fit. A host-RAM
+cache loaded the full context and passed short text/vision checks, but a
+full-window retrieval trial processed only about 40% of its first prompt
+after roughly 160 minutes and was stopped before producing an answer.
+Full-window prompts may take hours and need substantial RAM. This option
+does not reproduce the research F32 precision profile or qualify earlier
+speed gains. Auto Tune remains capped at 256K and does not select 1M by default.
 
 **Auto Tune** in Model Controls measures near-capacity input on your system and
 applies a passing configuration, then offers copyable VS Code/OpenAI-client limits.

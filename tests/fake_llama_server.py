@@ -37,6 +37,8 @@ if supports_cpu_share:
 parser.add_argument("--cpu-moe", action="store_true")
 parser.add_argument("--poll")
 parser.add_argument("--no-op-offload", action="store_true")
+if Path(__file__).stem != "llama-server-no-host-kv":
+    parser.add_argument("--no-kv-offload", action="store_true")
 parser.add_argument("--no-repack", action="store_true")
 parser.add_argument("--no-host", action="store_true")
 parser.add_argument("--ctx-size")
@@ -50,6 +52,14 @@ parser.add_argument("--flash-attn")
 parser.add_argument("--log-verbosity")
 parser.add_argument("--jinja", action="store_true")
 args, unknown = parser.parse_known_args()
+if getattr(args, "no_kv_offload", False):
+    stem = Path(args.model).stem
+    if stem != "host-kv-unconfirmed":
+        location = "CUDA0" if stem == "host-kv-gpu" else "CPU"
+        print(f"llama_kv_cache: {location} KV buffer size = 20480.00 MiB", flush=True)
+        print("llama_kv_cache: K (f16): 10240.00 MiB, V (f16): 10240.00 MiB", flush=True)
+        context = "262144" if stem == "host-kv-short-context" else args.ctx_size
+        print(f"srv: initializing, n_slots = 1, n_ctx_slot = {context}", flush=True)
 if (getattr(args, "moe_cache_cpu_share", None) is not None or
         any(arg.partition("=")[0] == "--moe-cache-cpu-share" for arg in unknown)):
     parser.error("Synapse must not pass --moe-cache-cpu-share")

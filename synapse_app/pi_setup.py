@@ -121,7 +121,7 @@ def loaded_context(port=8080):
             raise ValueError("Synapse status must be an object.")
         context = status.get("context")
         if (status.get("app_name") != "SYNAPSE" or status.get("state") != "ready" or
-                isinstance(context, bool) or not isinstance(context, int) or not 512 <= context <= 262144):
+                isinstance(context, bool) or not isinstance(context, int) or not 512 <= context <= 1048576):
             raise ValueError("Load a model in Synapse before refreshing Pi context limits.")
         return context
     finally:
@@ -159,7 +159,7 @@ def write_config(path, data):
 
 
 def require_pi_context(context):
-    if isinstance(context, bool) or not isinstance(context, int) or not 512 <= context <= 262144:
+    if isinstance(context, bool) or not isinstance(context, int) or not 512 <= context <= 1048576:
         raise ValueError("Pi configuration requires a valid loaded model context.")
     if context < PI_MIN_CONTEXT:
         raise ValueError(

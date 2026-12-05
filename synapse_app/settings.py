@@ -26,7 +26,7 @@ def read_context_policy(path: Path) -> int | None:
 
 
 INTEGER_LIMITS = {
-    "context": (512, 262144), "cpu_threads": (1, 65536), "batch_threads": (1, 65536),
+    "context": (512, 1048576), "cpu_threads": (1, 65536), "batch_threads": (1, 65536),
     "expert_cache_mib": (0, 65536), "fit_target_mib": (128, 65536), "cpu_poll": (0, 100),
     "op_offload_min_batch": (1, 8192), "draft_tokens": (1, 32),
 }

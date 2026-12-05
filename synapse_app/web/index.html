@@ -122,12 +122,14 @@
                 <option value="65536">64K (65,536 tokens)</option>
                 <option value="131072">128K (131,072 tokens)</option>
                 <option value="262144">256K (262,144 tokens)</option>
+                <option value="1048576">1M (1,048,576 tokens; experimental)</option>
                 <option value="custom">Custom...</option>
               </select>
               <div id="context-custom" hidden>
                 <label for="context">Custom context tokens</label>
-                <input id="context" type="number" value="4096" min="512" max="262144" step="1" required aria-describedby="placement-note">
+                <input id="context" type="number" value="4096" min="512" max="1048576" step="1" required aria-describedby="placement-note context-experimental-note">
               </div>
+              <p id="context-experimental-note" class="callout" role="status" hidden>Above 256K is an experimental override, not a quality-qualified preset. It requires a model advertising this context and a Standard llama.cpp backend supporting host-RAM attention cache. Full-window prompts may take hours and need substantial RAM. Auto Tune remains capped at 256K.</p>
               <p id="placement-note">Automatic uses upstream fitting with a VRAM margin. Larger contexts need more memory; 256K requires model and backend support.</p>
               <details>
                 <summary>Advanced performance (experimental)</summary>

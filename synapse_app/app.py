@@ -55,7 +55,11 @@ BODY_LIMIT = 8 * 1024 * 1024
 RESPONSE_LIMIT = 8 * 1024 * 1024
 MAX_QUEUED_CHATS = 4
 CHAT_QUEUE_TIMEOUT = 15 * 60
-MAX_CONTEXT = 262144
+MAX_CONTEXT = 1048576
+STANDARD_CONTEXT_LIMIT = 262144
+LONG_CONTEXT_WARNING = ("Contexts above 256K are experimental and not fully quality-qualified. "
+                        "Attention cache uses host RAM; full-window prompts may take hours. "
+                        "Capacity and performance depend on the model and available RAM.")
 HYBRID_VERIFICATION_TIMEOUT = 60
 KV_VERIFICATION_TIMEOUT = 60
 SPECULATION_VERIFICATION_TIMEOUT = 60
@@ -508,7 +512,7 @@ class Runtime:
                                  "Automatic mode selects a profile from GGUF metadata when a model is loaded."
                                  if self.execution_mode == "auto" and hybrid_plan is not None else
                                  "Standard execution; no compatible hybrid installation selected.")
-        if (type(hybrid_context) is not int or not 512 <= hybrid_context <= MAX_CONTEXT or
+        if (type(hybrid_context) is not int or not 512 <= hybrid_context <= STANDARD_CONTEXT_LIMIT or
                 type(hybrid_cache_mib) is not int or not 1 <= hybrid_cache_mib <= 65536 or
                 hybrid_transfer not in ("direct", "staged") or type(hybrid_generic) is not bool or
                 (hybrid_generic_cache_mib is not None and (type(hybrid_generic_cache_mib) is not int or
@@ -588,6 +592,9 @@ class Runtime:
             self.hy4_executable = executable_path
         options = llama_help_options(self.standard_executable) if backend_kind == "llama.cpp" else frozenset()
         self.native_cache_available = NATIVE_CACHE_FLAGS <= options
+        self.host_kv_available = "--no-kv-offload" in options
+        self.long_context_active = False
+        self.long_context_markers: set[str] = set()
         self.native_cache_cpu_share_available = NATIVE_CACHE_CPU_SHARE_FLAG in options
         self.hybrid_executable = backend_executable(hybrid_executable or executable) if hybrid_plan is not None else None
         if hybrid_plan is not None and not self.hybrid_executable:
@@ -826,6 +833,7 @@ class Runtime:
                 "engine_capabilities": {"standard": True, "hybrid": self.hybrid_plan is not None,
                                         "hosted": self.hybrid_plan is not None and self.hosted_capable,
                                         "native_cache": self.native_cache_available,
+                                        "long_context": self.host_kv_available,
                                         "native_cache_cpu_share": self.native_cache_cpu_share_available,
                                         "strata": self.strata.available(),
                                         "causal": self.causal.available(), "hy4": self.hy4_executable is not None},
@@ -856,7 +864,8 @@ class Runtime:
                 "hybrid_cache_mib": self.hybrid_cache_mib,
                 "hybrid_generic_cache_mib": self.hybrid_generic_cache_mib,
                 "hybrid_generic_transfer": self.hybrid_generic_transfer,
-                "execution_warning": HYBRID_WARNING if self.hybrid_active else None,
+                "execution_warning": LONG_CONTEXT_WARNING if self.long_context_active else HYBRID_WARNING if self.hybrid_active else None,
+                "host_attention_cache_verified": self.long_context_active and {"cpu", "kv", "context"} <= self.long_context_markers,
                 "hybrid_verified": self.hybrid_active and self.required_hybrid_markers <= self.hybrid_markers,
                 "fit_enabled": not self.hybrid_active and self.placement == "auto",
                 "context": self.context,
@@ -1198,6 +1207,19 @@ class Runtime:
             raise AppError(400, "Hybrid speculation supports native MTP only; use Standard mode for DFlash.")
         if type(context) is not int or not 512 <= context <= MAX_CONTEXT:
             raise AppError(400, f"Context must be an integer between 512 and {MAX_CONTEXT}.")
+        long_context = context > STANDARD_CONTEXT_LIMIT
+        if long_context:
+            if (self.backend_kind != "llama.cpp" or not self.host_kv_available or
+                    hybrid or strata or causal or hy4 or kv_cache_type != "f16" or draft_type != "none"):
+                raise AppError(400, "Contexts above 256K require Standard llama.cpp execution with "
+                               "--no-kv-offload support, F16 attention cache and no speculative decoding.")
+            try:
+                metadata = metadata or model_metadata(model)
+                limit = metadata.get(metadata["general.architecture"] + ".context_length")
+                if type(limit) is not int or limit < context:
+                    raise ValueError("The GGUF must advertise at least the requested context.")
+            except (OSError, ValueError, KeyError) as exc:
+                raise AppError(400, f"Cannot enable experimental long context: {exc}") from exc
         if placement not in ("auto", "cpu"):
             raise AppError(400, "Placement must be 'auto' or 'cpu'.")
         if kv_cache_type not in ("f16", "q8_0"):
@@ -1326,6 +1348,9 @@ class Runtime:
                 command += ["--poll", str(cpu_poll)]
                 if not host_op_offload:
                     command += ["--no-op-offload"]
+            if long_context:
+                command += ["--no-kv-offload", "--cache-type-k", "f16", "--cache-type-v", "f16",
+                            "--log-verbosity", "4"]
             if draft is not None:
                 command += ["--model-draft", str(draft)]
                 if self.backend_kind == "llama.cpp":
@@ -1456,6 +1481,11 @@ class Runtime:
             self.context = context
             self.requested_context = context
             self.context_warning = context_policy_warning
+            self.long_context_active = long_context
+            self.long_context_markers = set()
+            if long_context:
+                self.context_warning = LONG_CONTEXT_WARNING
+                LOG.warning("%s", LONG_CONTEXT_WARNING)
             self.placement = placement
             self.cpu_threads = cpu_threads
             self.batch_threads = batch_threads
@@ -1514,6 +1544,16 @@ class Runtime:
                                           else line.rstrip().replace(key, "[redacted]"))[:2000])
                         self.last_output_at = time.monotonic()
                         lower = line.lower()
+                        if self.long_context_active:
+                            buffer = re.search(r"(\S+)\s+KV buffer size\s*=\s*([0-9.]+)\s*MiB", line)
+                            if buffer and float(buffer[2]) > 0:
+                                if buffer[1] == "CPU":
+                                    self.long_context_markers.add("cpu")
+                                else:
+                                    self.state = "error"
+                                    self.error = "Experimental long context requires CPU attention cache; GPU cache fallback was not accepted."
+                                    LOG.error("%s", self.error)
+                                    backend_failed = True
                         if self.mmproj is not None and "loaded multimodal model" in lower and self.mmproj in line:
                             self.mmproj_verified = True
                         if self.hy4_active:
@@ -1535,6 +1575,8 @@ class Runtime:
                         cache = re.search(r"K \(([^)]+)\):.*V \(([^)]+)\):", line)
                         if cache and "kv_cache" in lower:
                             self.kv_cache_verified = cache[1] == cache[2] == self.kv_cache_type
+                            if self.long_context_active and self.kv_cache_verified:
+                                self.long_context_markers.add("kv")
                             if self.causal_active:
                                 if self.kv_cache_verified:
                                     self.causal_markers.add("kv")
@@ -1542,7 +1584,7 @@ class Runtime:
                                     self.state = "error"
                                     self.error = "The qualified provider did not confirm F16 K/V cache precision."
                                     backend_failed = True
-                            if (self.kv_cache_type == "q8_0" or self.native_cache_requested) and not self.kv_cache_verified:
+                            if (self.long_context_active or self.kv_cache_type == "q8_0" or self.native_cache_requested) and not self.kv_cache_verified:
                                 self.state = "error"
                                 self.error = (f"Requested {self.kv_cache_type} attention cache, but backend reported K={cache[1]}, "
                                               f"V={cache[2]}. No precision fallback was accepted.")
@@ -1662,7 +1704,13 @@ class Runtime:
                         reported_context = re.search(r"n_ctx_slot\s*=\s*'?(\d+)", line)
                         if reported_context:
                             actual = int(reported_context[1])
-                            if actual != self.requested_context and self.causal_active:
+                            if actual != self.requested_context and self.long_context_active:
+                                self.state = "error"
+                                self.error = (f"Backend context {actual} does not match the requested experimental "
+                                              f"{self.requested_context}. No shorter context fallback was accepted.")
+                                LOG.error("%s", self.error)
+                                backend_failed = True
+                            elif actual != self.requested_context and self.causal_active:
                                 self.state = "error"
                                 self.error = (f"Backend context {actual} does not match the qualified provider context "
                                               f"{self.requested_context}. No context fallback was accepted.")
@@ -1675,7 +1723,9 @@ class Runtime:
                                 backend_failed = True
                             elif actual > 0:
                                 self.context = actual
-                                self.context_warning = None
+                                self.context_warning = LONG_CONTEXT_WARNING if self.long_context_active else None
+                                if self.long_context_active:
+                                    self.long_context_markers.add("context")
                                 if self.hybrid_active:
                                     self.hybrid_markers.add("context")
                                 elif actual != self.requested_context:
@@ -1779,6 +1829,8 @@ class Runtime:
                                     self.loading_phase = f"Verifying {self.draft_type.upper()} speculative decoding"
                                 if self.mmproj is not None and not self.mmproj_verified:
                                     self.loading_phase = "Verifying vision projector"
+                                if self.long_context_active and not {"cpu", "kv", "context"} <= self.long_context_markers:
+                                    self.loading_phase = "Verifying experimental host-RAM attention cache"
                         if verify_speculation:
                             slots = self._backend_slots(port, key, timeout=1)
                             if not all(slot.get("speculative") is True for slot in slots):
@@ -1818,6 +1870,7 @@ class Runtime:
                                     (self.kv_cache_type != "q8_0" or
                                      (self.kv_cache_verified and self.flash_attention_verified is True)) and
                                     (self.mmproj is None or self.mmproj_verified) and
+                                    (not self.long_context_active or {"cpu", "kv", "context"} <= self.long_context_markers) and
                                     (not verify_speculation or self.speculation_verified)):
                                 self.state = "ready"
                                 if self.remember_load:
@@ -1856,10 +1909,13 @@ class Runtime:
                     projector_expired = (self.mmproj is not None and not self.mmproj_verified and
                                          self.backend_ready_at is not None and
                                          time.monotonic() - self.backend_ready_at >= PROJECTOR_VERIFICATION_TIMEOUT)
+                    long_context_expired = (self.long_context_active and self.backend_ready_at is not None and
+                                            time.monotonic() - self.backend_ready_at >= KV_VERIFICATION_TIMEOUT and
+                                            not {"cpu", "kv", "context"} <= self.long_context_markers)
                     if (self.process is process and self.state == "loading"
                             and (time.monotonic() >= deadline or verification_expired or cache_expired or
                                  speculation_expired or native_cache_expired or strata_expired or causal_expired or hy4_expired or
-                                 projector_expired)):
+                                 projector_expired or long_context_expired)):
                         self._terminate(process)
                         self.state = "error"
                         missing = ", ".join(sorted(self.required_hybrid_markers - self.hybrid_markers))
@@ -1890,6 +1946,9 @@ class Runtime:
                             self.error = "Provider verification timed out. No unverified execution fallback was accepted."
                         if self.mmproj is not None and not self.mmproj_verified:
                             self.error = "Vision projector activation was not confirmed. No text-only fallback was accepted."
+                        if self.long_context_active and not {"cpu", "kv", "context"} <= self.long_context_markers:
+                            self.error = ("Experimental long-context verification timed out: host-RAM attention cache, "
+                                          "F16 precision and exact requested slot context must be confirmed.")
                         LOG.error("%s", self.error)
                         return
             time.sleep(0.2)
@@ -1954,6 +2013,8 @@ class Runtime:
                 self.model = None
                 self.mmproj = None
                 self.mmproj_verified = False
+                self.long_context_active = False
+                self.long_context_markers.clear()
                 self.resources = None
                 self.resource_error = None
                 self.cpu_sample = None
@@ -2005,7 +2066,7 @@ class AppServer(ThreadingHTTPServer):
             lambda: self.runtime, metadata=model_metadata, compatible=supports_hybrid, layout=moe_layout,
             memory=lambda: system_probe().memory(), hardware=self._tuning_hardware,
             cpu_threads=default_cpu_threads, cpu_count=lambda: len(available_cpus()),
-            runtime_error=AppError, maximum=MAX_CONTEXT, store=tuning_store,
+            runtime_error=AppError, maximum=STANDARD_CONTEXT_LIMIT, store=tuning_store,
             choices=self.choices, machine=self._machine)
         archive = Path(sys.argv[0]).resolve() if sys.argv[0].endswith(".pyz") else None
         self.updates = _updates.UpdateManager(__version__, archive, automatic=update_checks)

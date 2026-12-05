@@ -137,6 +137,7 @@ function controls() {
   el("placement").querySelector('option[value="cpu"]').disabled =
     status?.backend_kind === "ik_llama.cpp" || selectedMode !== "standard";
   syncContextPicker();
+  el("context-experimental-note").hidden = Number(el("context").value) <= 262144;
 }
 
 function renderStatus() {

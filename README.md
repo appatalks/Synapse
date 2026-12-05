@@ -104,6 +104,8 @@ After approval, verify the local app and report any remaining steps.
    the first.
 2. Load the model and chat. Use [Auto Tune](docs/application_notes.md#auto-tune)
    to check capacity and measure supported engines on your system.
+   Context presets include Custom and a **1M experimental override**;
+   1M is unqualified, uses host RAM for attention cache, and can take hours.
 3. Open **Monitor** for hardware and generation metrics, or **Connect an app**
    to use the local API. [See the monitor](assets/screenshot-testing.png).
 

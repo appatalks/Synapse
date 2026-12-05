@@ -1154,7 +1154,7 @@ class LocalAppTests(unittest.TestCase):
     def test_standard_context_boundaries_and_ui_limit(self):
         code, _, body = self.request("GET", "/")
         self.assertEqual(code, 200)
-        self.assertRegex(body.decode(), r'<input id="context"[^>]*max="262144"')
+        self.assertRegex(body.decode(), r'<input id="context"[^>]*max="1048576"')
         for context in (512, 65536, 65537, 131072, 262144):
             with self.subTest(context=context):
                 status = self.load(context=context, execution_mode="standard")
@@ -1162,6 +1162,48 @@ class LocalAppTests(unittest.TestCase):
                 self.assertEqual(status["context"], context)
                 arguments = self.runtime.process.args
                 self.assertEqual(arguments[arguments.index("--ctx-size") + 1], str(context))
+                self.assertNotIn("--no-kv-offload", arguments)
+                self.runtime.stop()
+
+    def test_experimental_1m_context_uses_verified_host_attention_cache_and_saves_context(self):
+        write_metadata(self.model, {"general.architecture": "fixture", "fixture.context_length": 1048576})
+        status = self.load(context=1048576, execution_mode="standard")
+        self.assertEqual(status["context"], 1048576)
+        self.assertTrue(status["host_attention_cache_verified"])
+        self.assertIn("--no-kv-offload", self.runtime.process.args)
+        self.assertIn("experimental", status["context_warning"])
+        self.assertEqual(status["saved_model_settings"]["context"], 1048576)
+
+    def test_experimental_1m_context_rejects_unknown_model_limit_or_unsupported_backend(self):
+        for limit in (None, 262144):
+            metadata = {"general.architecture": "fixture"}
+            if limit is not None:
+                metadata["fixture.context_length"] = limit
+            write_metadata(self.model, metadata)
+            code, _, body = self.request("POST", "/api/v1/model/load",
+                                        {"model": str(self.model), "context": 1048576, "execution_mode": "standard"})
+            self.assertEqual(code, 400, body)
+            self.assertIsNone(self.runtime.process)
+        write_metadata(self.model, {"general.architecture": "fixture", "fixture.context_length": 1048576})
+        self.runtime.host_kv_available = False
+        code, _, body = self.request("POST", "/api/v1/model/load",
+                                    {"model": str(self.model), "context": 1048576, "execution_mode": "standard"})
+        self.assertEqual(code, 400, body)
+        self.assertIn(b"--no-kv-offload", body)
+        self.assertIsNone(self.runtime.process)
+
+    def test_experimental_long_context_rejects_gpu_cache_and_shorter_context_fallback(self):
+        for name in ("host-kv-gpu", "host-kv-short-context", "host-kv-unconfirmed"):
+            with self.subTest(name=name):
+                model = self.root / (name + ".gguf")
+                write_metadata(model, {"general.architecture": "fixture", "fixture.context_length": 1048576})
+                with mock.patch.object(app, "KV_VERIFICATION_TIMEOUT", 0.2):
+                    code, _, body = self.request("POST", "/api/v1/model/load",
+                                                {"model": str(model), "context": 1048576, "execution_mode": "standard"})
+                    self.assertEqual(code, 202, body)
+                    status = self.wait_state("error")
+                self.assertFalse(status["host_attention_cache_verified"])
+                self.assertIsNotNone(status["error"])
                 self.runtime.stop()
 
     def test_large_context_prompt_body_is_forwarded(self):
