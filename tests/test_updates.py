@@ -699,6 +699,113 @@ class UpdateTests(unittest.TestCase):
             with mock.patch("builtins.input", side_effect=["y", "1", ""]):
                 self.assertEqual(installer.select_backend("missing", self.archive), "missing")
 
+    def test_unix_backend_setup_requires_consent_and_preserves_existing_backend(self):
+        spec = importlib.util.spec_from_file_location("synapse_installer_test", ROOT / "install.py")
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        with mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(installer.shutil, "which", return_value=None), \
+                mock.patch.object(installer, "standard_backend_variant", return_value="cpu"), \
+                mock.patch.object(installer, "confirm_unix", return_value=False) as consent, \
+                mock.patch.object(installer, "install_unix_backend", return_value="verified/backend") as setup:
+            self.assertEqual(installer.select_backend("llama-server", self.archive), "llama-server")
+            setup.assert_not_called()
+            consent.return_value = True
+            self.assertEqual(installer.select_backend("llama-server", self.archive), "verified/backend")
+            setup.assert_called_once_with(self.root, "cpu")
+            setup.reset_mock()
+            self.assertEqual(installer.select_backend("llama-server", self.archive, interactive=False), "llama-server")
+            self.assertEqual(installer.select_backend("/explicit/missing", self.archive), "/explicit/missing")
+            with mock.patch.object(installer.shutil, "which", return_value="/existing/backend"):
+                self.assertEqual(installer.select_backend("llama-server", self.archive), "/existing/backend")
+            setup.assert_not_called()
+
+    def test_standard_backend_uses_current_preview_when_public_app_is_too_old(self):
+        spec = importlib.util.spec_from_file_location("synapse_installer_test", ROOT / "install.py")
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        prefix = self.root / "fresh"
+
+        def build(command, **kwargs):
+            output = Path(command[command.index("--output") + 1])
+            (output / "SYNAPSE.pyz").write_bytes(application("0.3.0rc1"))
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(sys, "argv", ["install.py", "--prefix", str(prefix),
+                                              "--standard-backend", "cpu", "--non-interactive",
+                                              "--no-accelerated", "--no-pi"]), \
+                mock.patch.object(installer, "latest_release", return_value=self.release), \
+                mock.patch.object(installer, "release_archive") as old_release, \
+                mock.patch.object(installer.subprocess, "run", side_effect=build), \
+                mock.patch.object(installer, "install_unix_backend", return_value="/verified/backend") as setup:
+            installer.main()
+        old_release.assert_not_called()
+        setup.assert_called_once_with(prefix, "cpu")
+        receipt = json.loads((prefix / "install.json").read_text())
+        self.assertEqual(receipt["version"], "0.3.0rc1")
+        self.assertEqual(receipt["channel"], "preview")
+        self.assertEqual(receipt["backend_args"], ["--llama-server", "/verified/backend", "--execution-mode", "standard"])
+
+    def test_unix_backend_tar_links_are_materialized_and_escapes_are_rejected(self):
+        import tarfile
+        spec = importlib.util.spec_from_file_location("synapse_installer_test", ROOT / "install.py")
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        for target, safe in (("lib.so.1", True), ("../../../outside", False), ("/outside", False)):
+            output = io.BytesIO()
+            with tarfile.open(fileobj=output, mode="w:gz") as archive:
+                entry = tarfile.TarInfo("bin/lib.so.1")
+                entry.size = 3
+                archive.addfile(entry, io.BytesIO(b"lib"))
+                link = tarfile.TarInfo("bin/lib.so")
+                link.type = tarfile.SYMTYPE
+                link.linkname = target
+                archive.addfile(link)
+            with tempfile.TemporaryDirectory(dir=self.root) as folder:
+                root = Path(folder)
+                if safe:
+                    installer.extract_backend_tar(output.getvalue(), root)
+                    self.assertEqual((root / "bin/lib.so").read_bytes(), b"lib")
+                    self.assertFalse((root / "bin/lib.so").is_symlink())
+                else:
+                    with self.assertRaisesRegex(ValueError, "Unsafe"):
+                        installer.extract_backend_tar(output.getvalue(), root)
+                    self.assertEqual(list(root.iterdir()), [])
+
+    def test_unix_backend_install_verifies_startup_and_cleans_up_failed_gpu(self):
+        import tarfile
+        spec = importlib.util.spec_from_file_location("synapse_installer_test", ROOT / "install.py")
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w:gz") as archive:
+            entry = tarfile.TarInfo("bin/llama-server")
+            entry.size = 6
+            entry.mode = 0o755
+            archive.addfile(entry, io.BytesIO(b"server"))
+        body = output.getvalue()
+        for variant, devices, succeeds in (("cpu", "", True), ("vulkan", "Vulkan0: GPU", True),
+                                            ("vulkan", "CPU: host", False)):
+            with self.subTest(variant=variant, devices=devices), \
+                    mock.patch.object(sys, "platform", "linux"), \
+                    mock.patch.object(installer.platform, "machine", return_value="x86_64"), \
+                    mock.patch.dict(installer.UNIX_BACKEND_HASHES, {("linux", variant, "x64"): hashlib.sha256(body).hexdigest()}), \
+                    mock.patch.object(installer, "download", return_value=body), \
+                    mock.patch.object(installer.subprocess, "run", side_effect=[
+                        mock.Mock(returncode=0, stdout="version: 1.1.0-dev (build 12969, commit 74e7f4465)", stderr=""),
+                        mock.Mock(returncode=0, stdout="--model --host --port", stderr=""),
+                        mock.Mock(returncode=0, stdout=devices, stderr="")]):
+                before = set(self.root.iterdir())
+                if succeeds:
+                    launcher = Path(installer.install_unix_backend(self.root, variant))
+                    self.assertTrue(os.access(launcher, os.X_OK))
+                    self.assertIn("LD_LIBRARY_PATH", launcher.read_text())
+                else:
+                    with self.assertRaisesRegex(ValueError, "no fallback"):
+                        installer.install_unix_backend(self.root, variant)
+                    self.assertEqual(set(self.root.iterdir()), before)
+
     def test_windows_backend_download_verification_extraction_and_cleanup(self):
         spec = importlib.util.spec_from_file_location("synapse_installer_test", ROOT / "install.py")
         installer = importlib.util.module_from_spec(spec)
@@ -718,14 +825,14 @@ class UpdateTests(unittest.TestCase):
                 mock.patch.dict(installer.WINDOWS_BACKEND_HASHES, {("cpu", "x64"): hashlib.sha256(body).hexdigest()}), \
                 mock.patch.object(installer.subprocess, "run", side_effect=[
                     mock.Mock(returncode=0, stdout="", stderr=(
-                        "version: 0.7.0-dev (build 11669, commit 620d2225c)\n"
+                        "version: 1.1.0-dev (build 12969, commit 74e7f4465)\n"
                         "built with Clang 20.1.8 for Windows x86_64\n")),
                     mock.Mock(returncode=0, stdout="--model --host --port", stderr="")]) as run:
             executable = Path(installer.install_windows_backend(self.root, "cpu"))
             self.assertEqual(executable.read_bytes(), b"test executable")
             self.assertEqual((executable.parent / "ggml.dll").read_bytes(), b"matching library")
             self.assertEqual(run.call_args_list[0].args[0], [str(executable), "--version"])
-            self.assertIn("/b11669/llama-b11669-bin-win-cpu-x64.zip", fetch.call_args.args[0])
+            self.assertIn("/b12969/llama-b12969-bin-win-cpu-x64.zip", fetch.call_args.args[0])
         prefix = self.root / "installed"
         with mock.patch.object(sys, "platform", "win32"), \
                 mock.patch.object(sys, "argv", ["install.py", "--local-package", str(self.archive),
@@ -782,7 +889,7 @@ class UpdateTests(unittest.TestCase):
             setup.assert_not_called()
             with mock.patch("builtins.input", side_effect=["y", "3"]):
                 self.assertEqual(installer.select_backend(current, self.archive, switch=True), "cuda/llama-server.exe")
-            setup.assert_called_once_with(self.root, "cuda-13.4")
+            setup.assert_called_once_with(self.root, "cuda-13.5")
             setup.side_effect = ValueError("CUDA GPU unavailable")
             with mock.patch("builtins.input", side_effect=["y", "3", ""]):
                 self.assertEqual(installer.select_backend(current, self.archive, switch=True), current)
@@ -809,23 +916,23 @@ class UpdateTests(unittest.TestCase):
                     mock.patch.object(sys, "platform", "win32"), \
                     mock.patch.dict(os.environ, {"PROCESSOR_ARCHITEW6432": "AMD64"}), \
                     mock.patch.object(installer.platform, "machine", return_value="AMD64"), \
-                    mock.patch.dict(installer.WINDOWS_BACKEND_HASHES, {("cuda-13.4", "x64"): hashlib.sha256(backend).hexdigest()}), \
+                    mock.patch.dict(installer.WINDOWS_BACKEND_HASHES, {("cuda-13.5", "x64"): hashlib.sha256(backend).hexdigest()}), \
                     mock.patch.dict(installer.WINDOWS_CUDA_RUNTIME_HASHES, {"x64": runtime_hash}), \
                     mock.patch.object(installer, "download", side_effect=[backend, runtime]) as fetch, \
                     mock.patch.object(installer.subprocess, "run", side_effect=[
-                        mock.Mock(returncode=0, stdout="version: 0.7.0-dev (build 11669, commit 620d2225c)", stderr=""),
+                        mock.Mock(returncode=0, stdout="version: 1.1.0-dev (build 12969, commit 74e7f4465)", stderr=""),
                         mock.Mock(returncode=0, stdout="--model --host --port", stderr=""),
                         mock.Mock(returncode=0, stdout=devices, stderr="")]):
                 before = set(self.root.iterdir())
                 if succeeds:
-                    executable = Path(installer.install_windows_backend(self.root, "cuda-13.4"))
+                    executable = Path(installer.install_windows_backend(self.root, "cuda-13.5"))
                     self.assertEqual((executable.parent / "cudart64_13.dll").read_bytes(), b"runtime")
                     self.assertEqual((executable.parent / "cublas64_13.dll").read_bytes(), b"blas")
-                    self.assertIn("llama-b11669-bin-win-cuda-13.4-x64.zip", fetch.call_args_list[0].args[0])
-                    self.assertIn("cudart-llama-bin-win-cuda-13.4-x64.zip", fetch.call_args_list[1].args[0])
+                    self.assertIn("llama-b12969-bin-win-cuda-13.5-x64.zip", fetch.call_args_list[0].args[0])
+                    self.assertIn("cudart-llama-bin-win-cuda-13.5-x64.zip", fetch.call_args_list[1].args[0])
                 else:
                     with self.assertRaisesRegex(ValueError, "CUDA"):
-                        installer.install_windows_backend(self.root, "cuda-13.4")
+                        installer.install_windows_backend(self.root, "cuda-13.5")
                     self.assertEqual(set(self.root.iterdir()), before)
 
     @unittest.skipIf(sys.platform == "win32", "Unix bootstrap requires bash and symlink support")

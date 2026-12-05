@@ -8,18 +8,47 @@ curl -fsSL https://raw.githubusercontent.com/appatalks/synapse/main/install.sh |
 
 Requirements: Python 3.10+, bash, curl, a browser and your own GGUF model.
 The script bootstraps from this repository over HTTPS, prefers a public
-checksummed zipapp, and clearly labels a source preview if no release exists.
+checksummed zipapp, and clearly labels a source preview if no release at least
+0.3.0rc1 exists. Older releases predate the current Qwen4 setup support.
 Review the script first if you do not want to pipe a network script into bash.
 
 - Application: `~/.local/share/synapse/SYNAPSE.pyz`
 - Launcher: `~/.local/bin/synapse` (use this full path if that folder is not on `PATH`)
 - No sudo, driver installation, model downloads or changes to your system Python.
 - Supply an existing backend with `--llama-server /path/to/llama-server`.
+- If no backend is found, approve the offered verified **b12969** download.
+  No compiler is needed. Linux x64 with a detected NVIDIA GPU is offered
+  CUDA 12.8 with matching runtime libraries (about 786 MiB total); otherwise
+  CPU is offered. macOS packages include upstream Metal support.
+- To explicitly install a new standard backend, including when an older one
+  already exists, add `--standard-backend auto` to the one-line command.
+  This is consent to download; it also works with `--non-interactive`.
+  `cpu` selects CPU packages, Linux `vulkan` selects Vulkan, and Linux x64
+  `cuda-12.8` selects CUDA explicitly. Existing backend files are kept.
 - `--prefix /private/folder` puts both app and launcher under that folder.
 - For an offline/local build, run `python install.py --local-package dist/SYNAPSE.pyz --no-accelerated`.
 
 The app opens `http://127.0.0.1:8080`. Ctrl+C stops it and its owned backend.
 `--port 0` chooses a free port; `--no-browser` suppresses browser opening.
+
+Downloaded standard backends are checksum-pinned upstream packages, separate
+from the legacy b11669 experimental hybrid setup. Standard setup disables
+legacy hybrid autodiscovery; **Engine: Automatic** remains available in the
+app. No research precision patch is enabled. Linux binaries require a
+compatible glibc/runtime; GPU packages require an existing compatible driver.
+Extraction, startup or GPU-detection failures stop setup with an explanation,
+not a silent fallback. Supply your own compatible backend on unsupported
+systems. Normal non-interactive installs do not download a backend unless
+`--standard-backend` is explicitly supplied.
+
+### Qwen4
+
+The new standard backend can load Qwen4 Q4 GGUF bundles. Select all required
+shards through the model library, then load the first shard. Model downloads
+still require separate consent; no model is downloaded by the installer.
+This enables text loading, not broad quality qualification or the research
+speed gains. Original BF16/FP8 conversion and F32 precision-profile setup are
+not included; compact native FP8, MTP and broad vision remain unqualified.
 
 ## Windows managed install
 
@@ -59,16 +88,16 @@ app runs; Ctrl+C stops it. Use `synapse --stop` from another terminal to stop it
 The installer checks `LLAMA_SERVER`/PATH and looks beside a supplied local
 package for `llama-server.exe`. If it cannot find the backend, interactive setup
 first asks **Auto-install llama-server.exe and configure SYNAPSE? [y/N]**.
-Accepting offers CPU (default), GPU via Vulkan, or **NVIDIA CUDA 13.4** for
+Accepting offers CPU (default), GPU via Vulkan, or **NVIDIA CUDA 13.5** for
 x64/ARM64 Windows. GPU builds require an already installed compatible driver;
 successful executable startup is not proof that a particular model will fit
 or generate faster. CUDA setup downloads both the server and matching runtime
-DLL package (about 552 MiB total on x64), verifies both pinned SHA-256 hashes,
+DLL package (about 631 MiB total on x64), verifies both pinned SHA-256 hashes,
 places the DLLs beside the server and requires `--list-devices` to detect a
 CUDA GPU. No NVIDIA driver or system CUDA toolkit is installed. An absent or
 unusable CUDA GPU fails explicitly rather than accepting CPU-only execution.
 
-Automatic setup downloads the official **b11669** package over HTTPS, verifies
+Automatic setup downloads the Qwen4-capable official **b12969** package over HTTPS, verifies
 its pinned SHA-256, safely extracts the EXE and DLLs into a new private folder
 under the app directory, and checks `--version` and server CLI support before
 remembering its path in the launchers. It does not replace existing backends,

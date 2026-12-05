@@ -41,8 +41,9 @@ failed, so the gains are not qualified production recommendations.
 
 ### Qwen4 compatibility
 
-- **Not yet supported out of the box.** Qwen4 needs a separately configured
-  compatible backend; the pinned b11669 backend cannot load the tested bundle.
+- **Q4 text setup:** the installer now offers a verified Qwen4-capable
+  b12969 backend. Existing backends are preserved; upgrade an older one using
+  the [installation guide](docs/installing.md#qwen4). Model downloads require consent.
 - **Q4 and full BF16:** text research is progressing, but production
   qualification is incomplete. The tested BF16 cache was slower, not faster.
 - **Official FP8:** the tested exact-F32 compatibility conversion needs
@@ -57,7 +58,8 @@ failed, so the gains are not qualified production recommendations.
 
 ## Install
 
-You need **Python 3.10+**, a compatible **llama-server**, and a **GGUF model**.
+You need **Python 3.10+** and a **GGUF model**. Setup can download a compatible
+**llama-server** with your consent; no compiler is needed.
 Ollama is not a replacement for llama-server.
 
 On **Linux or macOS**, with Python 3.10+ and curl:
@@ -70,6 +72,8 @@ The installer runs per-user, prefers a verified release, and labels source
 fallbacks as previews. It does not automatically install models, drivers or
 toolkits. [Review it first](install.sh), or supply your backend with
 `--llama-server /path/to/llama-server`.
+If an older backend is already installed, use `--standard-backend auto` on
+Linux/macOS or the Windows backend-switch option to install a new one.
 
 **Windows:** use the [PowerShell installer](docs/installing.md#windows-managed-install).
 It creates shortcuts and offers a verified backend download with your consent.

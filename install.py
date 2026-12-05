@@ -15,25 +15,158 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 
-from synapse_app.updates import download, install_archive, latest_release, release_archive, validate_archive
+from synapse_app.updates import download, install_archive, latest_release, release_archive, validate_archive, version_key
 
 
-WINDOWS_BACKEND_RELEASE = "b11669"
+WINDOWS_BACKEND_RELEASE = "b12969"
 WINDOWS_BACKEND_HASHES = {
-    ("cpu", "x64"): "37b3efcf962847ca869745fd4ccf7f5e7e8dacfeff9fa3523b4ca8cdc66d632b",
-    ("cpu", "arm64"): "9cff39ffed17edcd03a7d876073f74d7b48cd43a1e5eafdd59ee094185ad871b",
-    ("vulkan", "x64"): "2c07574e7bde71321cb785282b20cc821e951132149eeceeea32ddebdbf0598e",
-    ("vulkan", "arm64"): "963d3b185362cadca3de643409f916a5ce95dd0f7fd8617ba9ee5d8833ac1ef3",
-    ("cuda-13.4", "x64"): "3b92d5c064f5032e603e531d3ec8961f3bd6613e5dfad047399a92dec8e95dbc",
-    ("cuda-13.4", "arm64"): "6759d52197bef2955807c53778dc045110ac4e8677c4f113edad9fe5f8e9e97f",
+    ("cpu", "x64"): "c0a96cbe0db84bcaf9f7cd3d45b564320a33b5cfb44f3ddd258faa57fb0fe0e7",
+    ("cpu", "arm64"): "904ac36a348feb6d2be5f3c58b0251d37fd3245f6ef18e658499cf8841952df5",
+    ("vulkan", "x64"): "3fee05b4c7123a20a4a4c314b117ad87c31191565ed5baf84af90ee0766a344f",
+    ("vulkan", "arm64"): "514c6317389c76a98ad3fdfe5c194c98fbe3f8b6fc41c222fb7af1fa5b3381d6",
+    ("cuda-13.5", "x64"): "47f40ffa82e8cff8ce8f9d05e98662485ce3c4a6ebe780e7931e4827509af07b",
+    ("cuda-13.5", "arm64"): "287c72b2f9a0458470e65eadd002f38804535a8b829d0b8e220fe317b6f3faba",
 }
 WINDOWS_CUDA_RUNTIME_HASHES = {
-    "x64": "738f8c251ac22b70c3ae6f83a10cf222725df0395246a2cf58f32bdb85fbe668",
-    "arm64": "642dcde8805b3e3165ca710a5443b3b4044b27d96bd3ee3132473988c9bcb774",
+    "x64": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
+    "arm64": "f89e7b2457f627d052dd99f42205ddfd01964454809754cdc649cffc74320dca",
 }
+
+UNIX_BACKEND_HASHES = {
+    ("linux", "cpu", "x64"): "12681bb29e1691d88f2687f7aaed3fae4a22195fa47c395335b12ec57c0dec86",
+    ("linux", "cpu", "arm64"): "fb1c8c29ffc6c9caa23ada6b3c0263179e74f49a79f6332195ac2c9a6e159a0a",
+    ("linux", "vulkan", "x64"): "0c2a4668bb8d1dc2cf968796620966e73faaae23dc652b279cc718fa538e3da0",
+    ("linux", "vulkan", "arm64"): "26d20d0bbfa1b2cd758107dbf92551f497f7e2247d4245daa0ac30530e594b0f",
+    ("linux", "cuda-12.8", "x64"): "f99de6cc7da105eb0d2fecdde6d203f9f9a5aa8304fdeb2e2e08d7e4b290edc6",
+    ("darwin", "cpu", "x64"): "4f721762584e9b7d237e82dbec634aad57b80c05ac9723948316ad5f413c3185",
+    ("darwin", "cpu", "arm64"): "e0cc727cd259ab9d6019c42fac923bada1ea6b99399922ee80b0ade3f4ed61f9",
+}
+UNIX_CUDA_RUNTIME_SHA = "0e17a31a933d76ab555ac1c825760a7d821759755048755f501f0495a0b6cabd"
+
+
+def backend_version_verified(output):
+    return bool(re.search(r"(?m)^version:\s*(?:12969\b|\S+\s+\(build 12969,\s*commit 74e7f44[0-9a-f]*\))", output))
+
+
+def standard_backend_variant():
+    if sys.platform == "linux" and platform.machine().lower() in ("x86_64", "amd64") and shutil.which("nvidia-smi"):
+        result = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode == 0 and result.stdout.strip():
+            return "cuda-12.8"
+    return "cpu"
+
+
+def extract_backend_tar(body, root):
+    with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as archive:
+        entries = archive.getmembers()
+        if len(entries) > 512 or sum(entry.size for entry in entries) > 2 * 1024**3:
+            raise ValueError("Backend archive is unexpectedly large.")
+        seen = set()
+        for entry in entries:
+            relative = entry.name.rstrip("/")
+            parts = relative.split("/")
+            if (not relative or any(part in ("", ".", "..") for part in parts) or
+                    "\\" in relative or not (root / relative).resolve().is_relative_to(root.resolve()) or
+                    relative in seen or not (entry.isfile() or entry.isdir() or entry.issym() or entry.islnk())):
+                raise ValueError("Unsafe or duplicate backend archive path.")
+            seen.add(relative)
+            if entry.issym() or entry.islnk():
+                target = (Path(relative).parent / entry.linkname if entry.issym() else Path(entry.linkname))
+                if (Path(entry.linkname).is_absolute() or "\\" in entry.linkname or
+                        not (root / target).resolve().is_relative_to(root.resolve())):
+                    raise ValueError("Unsafe backend archive link.")
+        # Materialize safe internal links as regular files; no installed symlinks.
+        for entry in entries:
+            destination = root / entry.name
+            if entry.isdir():
+                destination.mkdir(parents=True, exist_ok=True)
+                continue
+            try:
+                source = archive.extractfile(entry)
+            except (KeyError, tarfile.TarError) as error:
+                raise ValueError("Backend archive link does not resolve to file content.") from error
+            if source is None:
+                raise ValueError("Backend archive entry has no file content.")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with source, destination.open("xb") as output:
+                shutil.copyfileobj(source, output)
+            destination.chmod(0o755 if entry.mode & 0o111 else 0o644)
+
+
+def install_unix_backend(directory, variant):
+    architecture = {"x86_64": "x64", "amd64": "x64", "arm64": "arm64", "aarch64": "arm64"}.get(platform.machine().lower())
+    expected = UNIX_BACKEND_HASHES.get((sys.platform, variant, architecture))
+    if expected is None:
+        raise ValueError("No pinned prebuilt backend for this platform and selection; supply --llama-server.")
+    system = "macos" if sys.platform == "darwin" else "ubuntu"
+    suffix = "" if variant == "cpu" else f"-{variant}"
+    name = f"llama-{WINDOWS_BACKEND_RELEASE}-bin-{system}{suffix}-{architecture}.tar.gz"
+    base = f"https://github.com/ggml-org/llama.cpp/releases/download/{WINDOWS_BACKEND_RELEASE}/"
+    print(f"Downloading verified {name}; no compiler, drivers or model downloads.", flush=True)
+    body = download(base + name, 256 * 1024**2)
+    if hashlib.sha256(body).hexdigest() != expected:
+        raise ValueError("Backend checksum verification failed. Nothing was installed.")
+    if directory.is_symlink():
+        raise ValueError("Refusing a symlinked backend installation directory.")
+    root = Path(tempfile.mkdtemp(prefix=f"llama-{WINDOWS_BACKEND_RELEASE}-{variant}-", dir=directory))
+    installed = False
+    try:
+        extract_backend_tar(body, root)
+        servers = list(root.rglob("llama-server"))
+        if len(servers) != 1:
+            raise ValueError("Backend archive must contain exactly one llama-server.")
+        executable = servers[0]
+        if variant == "cuda-12.8":
+            runtime = f"cudart-llama-{WINDOWS_BACKEND_RELEASE}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+            print("Downloading matching CUDA runtime libraries (about 567 MiB).", flush=True)
+            body = download(base + runtime, 640 * 1024**2)
+            if hashlib.sha256(body).hexdigest() != UNIX_CUDA_RUNTIME_SHA:
+                raise ValueError("CUDA runtime checksum verification failed.")
+            runtime_root = root / "cuda-runtime"
+            runtime_root.mkdir()
+            extract_backend_tar(body, runtime_root)
+            libraries = [p for p in runtime_root.rglob("*") if p.is_file() and ".so" in p.name]
+            if not libraries:
+                raise ValueError("CUDA runtime archive has no shared libraries.")
+            for library in libraries:
+                destination = executable.parent / library.name
+                if destination.exists():
+                    if destination.read_bytes() != library.read_bytes():
+                        raise ValueError("CUDA runtime conflicts with backend library.")
+                else:
+                    shutil.copy2(library, destination)
+        environment = {key: value for key, value in os.environ.items()
+                       if not key.startswith(("LLAMA_", "GGML_", "STRATA_", "VRAMBRIDGE_", "LD_", "DYLD_"))}
+        environment["LD_LIBRARY_PATH"] = str(executable.parent)
+        for option in ("--version", "--help", "--list-devices"):
+            result = subprocess.run([str(executable), option], cwd=executable.parent, env=environment,
+                                    capture_output=True, text=True, errors="replace", timeout=30)
+            output = result.stdout + result.stderr
+            valid = (backend_version_verified(output) if option == "--version" else
+                     all(flag in output for flag in ("--model", "--host", "--port")) if option == "--help" else
+                     variant == "cpu" or bool(re.search(r"(?m)^\s*(CUDA|Vulkan)\d+:", output)))
+            if result.returncode or not valid:
+                raise ValueError("Prebuilt backend startup check failed; no fallback selected. "
+                                 "Check OS/runtime and GPU driver compatibility, or supply --llama-server.\n" + output[-2000:])
+        if sys.platform == "linux":
+            launcher = executable.parent / "synapse-llama-server"
+            launcher.write_text("#!/usr/bin/env bash\nset -euo pipefail\nexport LD_LIBRARY_PATH=" +
+                                shlex.quote(str(executable.parent)) + "\nexec " + shlex.quote(str(executable)) + ' "$@"\n')
+            launcher.chmod(0o755)
+            executable = launcher
+        installed = True
+        print(f"Verified Qwen4-capable standard backend installed at {executable}")
+        return str(executable)
+    except tarfile.TarError as error:
+        raise ValueError("Backend TAR archive is invalid or corrupt.") from error
+    finally:
+        if not installed:
+            shutil.rmtree(root)
 
 
 WINDOWS_PATH_VALUE = r"""
@@ -172,7 +305,7 @@ def install_windows_backend(directory, variant):
     name = f"llama-{WINDOWS_BACKEND_RELEASE}-bin-win-{variant}-{architecture}.zip"
     url = f"https://github.com/ggml-org/llama.cpp/releases/download/{WINDOWS_BACKEND_RELEASE}/{name}"
     print(f"Downloading {name} from ggml-org/llama.cpp...", flush=True)
-    body = download(url, (256 if variant == "cuda-13.4" else 128) * 1024 * 1024)
+    body = download(url, (256 if variant == "cuda-13.5" else 128) * 1024 * 1024)
     if hashlib.sha256(body).hexdigest() != expected:
         raise ValueError("llama.cpp backend checksum verification failed. Nothing was installed.")
     if directory.is_symlink():
@@ -185,8 +318,8 @@ def install_windows_backend(directory, variant):
         if len(servers) != 1:
             raise ValueError("Backend archive must contain exactly one llama-server.exe.")
         executable = servers[0]
-        if variant == "cuda-13.4":
-            runtime_name = f"cudart-llama-bin-win-cuda-13.4-{architecture}.zip"
+        if variant == "cuda-13.5":
+            runtime_name = f"cudart-llama-bin-win-cuda-13.5-{architecture}.zip"
             print(f"Downloading matching CUDA runtime DLLs: {runtime_name}", flush=True)
             body = download(f"https://github.com/ggml-org/llama.cpp/releases/download/{WINDOWS_BACKEND_RELEASE}/{runtime_name}",
                             512 * 1024 * 1024)
@@ -211,14 +344,14 @@ def install_windows_backend(directory, variant):
             result = subprocess.run([str(executable), option], cwd=executable.parent, env=environment,
                                     capture_output=True, text=True, errors="replace", timeout=30)
             output = result.stdout + result.stderr
-            valid = (re.search(r"(?m)^version:\s*(?:11669\b|\S+\s+\(build 11669,\s*commit [0-9a-f]+\))", output)
+            valid = (backend_version_verified(output)
                      if option == "--version" else
                      all(flag in output for flag in ("--model", "--host", "--port")))
             if result.returncode != 0 or not valid:
                 raise ValueError("The downloaded llama-server.exe could not pass its startup checks.\n"
                                  "Check Windows security, required Visual C++ runtime and existing GPU drivers.\n"
                                  + output[-2000:])
-        if variant == "cuda-13.4":
+        if variant == "cuda-13.5":
             result = subprocess.run([str(executable), "--list-devices"], cwd=executable.parent, env=environment,
                                     capture_output=True, text=True, errors="replace", timeout=30)
             if result.returncode != 0 or not re.search(r"(?m)^\s*CUDA\d+:", result.stdout + result.stderr):
@@ -242,6 +375,12 @@ def select_backend(value, package, interactive=True, directory=None, switch=Fals
     if sys.platform != "win32":
         if switch:
             raise ValueError("Interactive backend switching is Windows-only; use --llama-server for an existing backend.")
+        if interactive and value == "llama-server" and sys.platform in ("linux", "darwin"):
+            variant = standard_backend_variant()
+            print(f"Suggested backend: {variant} ({'about 786 MiB' if variant == 'cuda-12.8' else 'about 12-23 MiB'} download).")
+            if confirm_unix("Download a verified Qwen4-capable standard backend? No drivers or models. [y/N] ",
+                            "--standard-backend auto"):
+                return install_unix_backend(directory or package.parent, variant)
         return value
     if switch and (not interactive or not sys.stdin.isatty() or not sys.stdout.isatty()):
         raise ValueError("--switch-backend requires an interactive Windows terminal.")
@@ -262,15 +401,15 @@ def select_backend(value, package, interactive=True, directory=None, switch=Fals
         if input("Auto-install llama-server.exe and configure SYNAPSE? [y/N]: ").strip().lower() in ("y", "yes"):
             print("1. CPU (default; no GPU driver required)\n"
                   "2. GPU via Vulkan (requires an existing Vulkan-capable GPU driver)\n"
-                  "3. NVIDIA CUDA 13.4 (requires a compatible NVIDIA GPU/driver; matching runtime DLLs included)")
-            print("CUDA x64 downloads about 552 MiB. No driver or system CUDA toolkit is installed.")
+                  "3. NVIDIA CUDA 13.5 (requires a compatible NVIDIA GPU/driver; matching runtime DLLs included)")
+            print("CUDA x64 downloads about 631 MiB. No driver or system CUDA toolkit is installed.")
             while True:
                 variant = input("Choose backend [1/2/3, Enter for CPU]: ").strip()
                 if variant in ("", "1", "2", "3"):
                     break
                 print("Please choose 1, 2 or 3.")
             try:
-                return install_windows_backend(destination, {"2": "vulkan", "3": "cuda-13.4"}.get(variant, "cpu"))
+                return install_windows_backend(destination, {"2": "vulkan", "3": "cuda-13.5"}.get(variant, "cpu"))
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"Automatic backend setup failed: {error}\n"
                       "No fallback backend was selected. Choose an existing backend below or set up later.")
@@ -419,6 +558,8 @@ def main():
     parser.add_argument("--prefix", type=Path, help="private installation directory (also puts the launcher in PREFIX/bin)")
     parser.add_argument("--local-package", type=Path, help="install an explicitly supplied local SYNAPSE.pyz without a release download")
     parser.add_argument("--llama-server", help="backend path to save in the launcher")
+    parser.add_argument("--standard-backend", choices=("auto", "cpu", "vulkan", "cuda-12.8"),
+                        help="consent to download a pinned Linux/macOS standard backend; existing backends are kept")
     parser.add_argument("--switch-backend", action="store_true", help="show Windows backend setup again, retaining the current backend on cancel")
     parser.add_argument("--non-interactive", action="store_true", help="skip interactive backend, acceleration and Pi offers")
     pi_choice = parser.add_mutually_exclusive_group()
@@ -432,6 +573,8 @@ def main():
     choice.add_argument("--no-accelerated", action="store_true", help="do not offer accelerated-backend setup")
     parser.add_argument("--launch", action="store_true", help="open SYNAPSE after installation")
     args = parser.parse_args()
+    if args.standard_backend and (sys.platform not in ("linux", "darwin") or args.llama_server or args.accelerated):
+        parser.error("--standard-backend requires Linux/macOS and cannot be combined with --llama-server or --accelerated.")
     if args.switch_backend and (sys.platform != "win32" or args.non_interactive or args.llama_server):
         parser.error("--switch-backend requires interactive Windows setup and cannot be combined with --llama-server.")
     windows = sys.platform == "win32"
@@ -457,6 +600,9 @@ def main():
     staged = None
     try:
         release = None if args.local_package else latest_release()
+        if release and version_key(release["version"]) < version_key("0.3.0rc1"):
+            print("The public app release predates Qwen4 setup support; using a labeled current-source preview.")
+            release = None
         if args.local_package:
             version = validate_archive(args.local_package)
             descriptor, name = tempfile.mkstemp(prefix=".synapse-local-", dir=directory)
@@ -490,10 +636,19 @@ def main():
         backend_args = previous.get("backend_args", ["--llama-server", os.environ.get("LLAMA_SERVER", "llama-server")])
         if args.llama_server:
             backend_args = ["--llama-server", args.llama_server]
-        backend_args[1] = select_backend(backend_args[1], args.local_package or target,
-                                         interactive=not args.non_interactive, directory=directory, switch=args.switch_backend)
+        if args.standard_backend:
+            variant = standard_backend_variant() if args.standard_backend == "auto" else args.standard_backend
+            backend_args = ["--llama-server", install_unix_backend(directory, variant), "--execution-mode", "standard"]
+        else:
+            backend_args[1] = select_backend(backend_args[1], args.local_package or target,
+                                             interactive=not args.non_interactive, directory=directory, switch=args.switch_backend)
+            if len(backend_args) == 2 and (
+                    Path(backend_args[1]).name == "synapse-llama-server" or
+                    sys.platform == "darwin" and Path(backend_args[1]).is_relative_to(directory)):
+                backend_args += ["--execution-mode", "standard"]
         accelerated = args.accelerated
-        if sys.platform == "linux" and not args.no_accelerated and not accelerated and not args.non_interactive:
+        if (sys.platform == "linux" and not args.standard_backend and "--execution-mode" not in backend_args and
+                not args.no_accelerated and not accelerated and not args.non_interactive):
             accelerated = confirm_unix(
                 "Offer experimental Linux/NVIDIA acceleration? Builds native code; no model downloads. [y/N] ",
                 "--accelerated")
@@ -567,5 +722,5 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         raise SystemExit(130)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise SystemExit(f"SYNAPSE installation failed: {error}") from error
