@@ -55,6 +55,37 @@ export function contextEditable(status, mode) {
   return mode === "standard" || (mode === "auto" && status?.hybrid_available === false);
 }
 
+export function bindContextPicker(input, picker, customField) {
+  let custom = false;
+  let previous = input.value;
+  const sync = () => {
+    if (input.value !== previous) custom = false;
+    previous = input.value;
+    const preset = Array.from(picker.options).some((option) => option.value === input.value);
+    picker.value = custom || !preset ? "custom" : input.value;
+    customField.hidden = picker.value !== "custom";
+    picker.disabled = input.disabled;
+  };
+  picker.addEventListener("change", () => {
+    if (picker.disabled) return;
+    custom = picker.value === "custom";
+    if (custom) {
+      sync();
+      input.focus();
+    } else {
+      input.value = picker.value;
+      previous = input.value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+  input.addEventListener("input", () => {
+    previous = input.value;
+    sync();
+  });
+  sync();
+  return sync;
+}
+
 export function explicitContextForModel(selectedModel, model) {
   return selectedModel !== undefined && (selectedModel === "" || selectedModel === model.trim());
 }

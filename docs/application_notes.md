@@ -116,6 +116,14 @@ editable. Toggling back restores your in-page manual values for the same
 model. Changing engine turns speculative decoding off; reselect a compatible
 draft before loading if needed. No engine toggle unloads or reloads a model.
 
+**Context tokens** offers presets from 4K through 256K, plus **Custom...**
+for an exact value within the supported range (512-262,144 tokens). Saved
+non-preset values remain visible as Custom. Choosing a preset counts as an
+explicit context edit, just like typing a custom value; engine policy and
+model/backend capacity checks still apply. Unload the model before changing
+context. Presets do not guarantee that a context fits or is quality-qualified.
+The 1M research path is not yet a supported preset.
+
 **Auto Tune** in Model Controls measures near-capacity input on your system and
 applies a passing configuration, then offers copyable VS Code/OpenAI-client limits.
 Balanced daily use tests up to 32K; Maximum Context can test up to the model limit

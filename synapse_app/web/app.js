@@ -5,7 +5,7 @@ import { navigate } from "./navigation.mjs";
 import { MonitorView } from "./monitor.mjs";
 import { UpdateView } from "./updates.mjs";
 import { bindChatInput } from "./chat-input.mjs";
-import { bindEngineSelection, bindReasoningEffort, bindSettingsTabs, contextEditable, draftControls, elapsed, engineSettingsText, explicitContextForModel, loadingText, modelLoadPayload, ModelPrecheck, restoreModelControls, statusPollDelay, tuningPayload } from "./model-controls.mjs";
+import { bindContextPicker, bindEngineSelection, bindReasoningEffort, bindSettingsTabs, contextEditable, draftControls, elapsed, engineSettingsText, explicitContextForModel, loadingText, modelLoadPayload, ModelPrecheck, restoreModelControls, statusPollDelay, tuningPayload } from "./model-controls.mjs";
 
 const el = (id) => document.getElementById(id);
 let status = null;
@@ -29,6 +29,7 @@ let libraryBusy = false;
 const manualFields = ["context", "placement", "cpu-threads", "batch-threads", "cpu-poll",
   "host-op-offload", "op-offload-min-batch", "load-mode", "expert-cache", "fit-target"];
 const syncEngineSelection = bindEngineSelection(el("allow-hybrid"), el("execution-mode"), engineChanged);
+const syncContextPicker = bindContextPicker(el("context"), el("context-preset"), el("context-custom"));
 const modelPrecheck = new ModelPrecheck({
   input: el("model"), button: el("precheck-model"), output: el("model-precheck"), request, changed: controls,
 });
@@ -135,6 +136,7 @@ function controls() {
   el("expert-cache").placeholder = selectedMode === "hybrid" ? "Installed profile (check eligibility)" : "";
   el("placement").querySelector('option[value="cpu"]').disabled =
     status?.backend_kind === "ik_llama.cpp" || selectedMode !== "standard";
+  syncContextPicker();
 }
 
 function renderStatus() {

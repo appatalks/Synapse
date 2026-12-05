@@ -113,8 +113,21 @@
               <summary>Run settings</summary>
               <label for="placement">Execution</label>
               <select id="placement"><option value="auto">Automatic CPU / GPU placement</option><option value="cpu">CPU only</option></select>
-              <label for="context">Context tokens</label>
-              <input id="context" type="number" value="4096" min="512" max="262144" step="1" required>
+              <label for="context-preset">Context tokens</label>
+              <select id="context-preset" aria-describedby="placement-note">
+                <option value="4096" selected>4K (4,096 tokens)</option>
+                <option value="8192">8K (8,192 tokens)</option>
+                <option value="16384">16K (16,384 tokens)</option>
+                <option value="32768">32K (32,768 tokens)</option>
+                <option value="65536">64K (65,536 tokens)</option>
+                <option value="131072">128K (131,072 tokens)</option>
+                <option value="262144">256K (262,144 tokens)</option>
+                <option value="custom">Custom...</option>
+              </select>
+              <div id="context-custom" hidden>
+                <label for="context">Custom context tokens</label>
+                <input id="context" type="number" value="4096" min="512" max="262144" step="1" required aria-describedby="placement-note">
+              </div>
               <p id="placement-note">Automatic uses upstream fitting with a VRAM margin. Larger contexts need more memory; 256K requires model and backend support.</p>
               <details>
                 <summary>Advanced performance (experimental)</summary>

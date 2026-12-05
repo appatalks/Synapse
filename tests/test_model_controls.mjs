@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { bindEngineSelection, bindReasoningEffort, bindSettingsTabs, contextEditable, draftControls, elapsed, engineSettingsText, explicitContextForModel, loadingText, modelLoadPayload, ModelPrecheck, precheckText, restoreModelControls, statusPollDelay, tuningPayload } from "../synapse_app/web/model-controls.mjs";
+import { bindContextPicker, bindEngineSelection, bindReasoningEffort, bindSettingsTabs, contextEditable, draftControls, elapsed, engineSettingsText, explicitContextForModel, loadingText, modelLoadPayload, ModelPrecheck, precheckText, restoreModelControls, statusPollDelay, tuningPayload } from "../synapse_app/web/model-controls.mjs";
 
 test("allowing unavailable Hybrid keeps Automatic context editable and forwards the chosen value", () => {
   const status = { hybrid_available: false };
@@ -37,6 +37,57 @@ class Select extends EventTarget {
   constructor(value) { super(); this.value = value; }
   choose(value) { this.value = value; this.dispatchEvent(new Event("change")); }
 }
+
+test("context presets forward edits while Custom preserves arbitrary saved values", () => {
+  const input = new Select("4096"), picker = new Select("4096"), field = {};
+  input.focus = () => { input.focused = true; };
+  picker.options = ["4096", "32768", "65536", "custom"].map((value) => ({ value }));
+  const edits = [];
+  const sync = bindContextPicker(input, picker, field);
+  input.addEventListener("input", () => edits.push(input.value));
+  assert.equal(field.hidden, true);
+  picker.choose("32768");
+  assert.equal(input.value, "32768");
+  assert.deepEqual(edits, ["32768"]);
+  picker.choose("custom");
+  assert.equal(field.hidden, false);
+  assert.equal(input.focused, true);
+  assert.equal(input.value, "32768");
+  input.value = "64512";
+  input.dispatchEvent(new Event("input"));
+  assert.equal(picker.value, "custom");
+  sync();
+  assert.equal(field.hidden, false);
+  input.value = "65536";
+  sync();
+  assert.equal(picker.value, "65536");
+  assert.equal(field.hidden, true);
+  input.value = "256256";
+  sync();
+  assert.equal(picker.value, "custom");
+  assert.equal(field.hidden, false);
+});
+
+test("context picker follows engine/loading locks and does not mark restored values as edits", () => {
+  const input = new Select("64512"), picker = new Select(""), field = {};
+  input.focus = () => {};
+  picker.options = ["32768", "custom"].map((value) => ({ value }));
+  let edits = 0;
+  input.addEventListener("input", () => { edits += 1; });
+  const sync = bindContextPicker(input, picker, field);
+  input.disabled = true;
+  sync();
+  assert.equal(picker.disabled, true);
+  picker.choose("32768");
+  assert.equal(input.value, "64512");
+  input.value = "32768";
+  sync();
+  assert.equal(picker.value, "32768");
+  assert.equal(edits, 0);
+  input.disabled = false;
+  sync();
+  assert.equal(picker.disabled, false);
+});
 
 test("settings tabs switch panels and support keyboard navigation", () => {
   class Tab extends EventTarget {
