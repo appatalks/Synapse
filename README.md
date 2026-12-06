@@ -39,6 +39,15 @@ other measured rows are three-run medians. Some earlier accuracy checks
 failed, so the gains are not qualified production recommendations.
 [Settings and benchmark methods](docs/benchmarks/README.md).
 
+**Benchmark transparency:** In a bounded 1K Qwen comparison, Strata measured
+57.26 tok/s versus 31.32 tok/s for Synapse's native path; a refined 9 GiB
+native-cache run measured 39.69 tok/s. This is a workload-specific result, not
+a universal speed claim or a fully repeated matched cohort: the native trials
+were reused after a transport-only fix. Strata leads in this reported
+comparison. Synapse continues to be maintained as an experimental engine; its
+results above do not establish speed parity with Strata or broad quality
+qualification. [See the comparison and limitations](https://github.com/appatalks/unified-memory-scheduler/blob/6127fa39a3b1bce3cdfbcd14003c619bd5a6adf8/benchmarks/README.md#matched-architecture-and-accepted-output-study).
+
 ### Qwen4 compatibility
 
 - **Q4 text setup:** the installer now offers a verified Qwen4-capable
