@@ -1376,7 +1376,8 @@ class Runtime:
             environment = {
                 key: value for key, value in os.environ.items()
                 if not key.startswith(("LLAMA_ARG_", "GGML_CUDA_ENABLE_UNIFIED_MEMORY", "VRAMBRIDGE_HYBRID_"))
-                and key not in ("GGML_OP_OFFLOAD_MIN_BATCH", "GGML_CUDA_REGISTER_HOST", "GGML_CUDA_HOST_MAILBOX")
+                and key not in ("GGML_OP_OFFLOAD_MIN_BATCH", "GGML_CUDA_REGISTER_HOST", "GGML_CUDA_HOST_MAILBOX",
+                                "GGML_CPU_BF16_F32", "GGML_CPU_REFERENCE_F32", "GGML_CUDA_REFERENCE_F32")
             }
             if native_cache:
                 environment = {key: value for key, value in environment.items()

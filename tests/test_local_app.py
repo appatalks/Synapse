@@ -1550,12 +1550,19 @@ class LocalAppTests(unittest.TestCase):
         self.assertIsNone(self.runtime.process)
 
     def test_cpu_flags_and_environment_isolation(self):
+        reference_flags = {"GGML_CPU_BF16_F32": "1", "GGML_CPU_REFERENCE_F32": "1",
+                           "GGML_CUDA_REFERENCE_F32": "1"}
         with mock.patch.dict(os.environ, {"LLAMA_ARG_MODEL": "bad",
                                          "GGML_CUDA_ENABLE_UNIFIED_MEMORY": "1",
                                          "VRAMBRIDGE_HYBRID_PLAN": "/unexpected/plan",
                                          "VRAMBRIDGE_HYBRID_DIRECT": "1",
-                                         "GGML_CUDA_REGISTER_HOST": "1"}):
+                                         "GGML_CUDA_REGISTER_HOST": "1", **reference_flags}), \
+                mock.patch.object(app.subprocess, "Popen", wraps=subprocess.Popen) as launched:
             status = self.load(placement="cpu")
+        environments = [call.kwargs["env"] for call in launched.call_args_list
+                        if "env" in call.kwargs and "--model" in call.args[0]]
+        self.assertEqual(len(environments), 1)
+        self.assertTrue(all(name not in environments[0] for name in reference_flags))
         self.assertIn('"gpu_layers": "0"', "\n".join(status["logs"]))
         self.assertIn('"inherited_override": false', "\n".join(status["logs"]))
         self.assertIn('"managed_memory": false', "\n".join(status["logs"]))
